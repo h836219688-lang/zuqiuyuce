@@ -148,32 +148,32 @@ def top_scores(probs, n=3):
 
 
 def main():
-    # 1. 水位数据(核心: 初盘 vs 即时盘)
+    # 1. 水位数据(核心: 初盘 vs 即时盘, 全球)
     odds = fetch_score_odds()
     odds_by_mid = {o["mid"]: o for o in odds}
-    print(f"水位数据(scoreOdds_bf.txt): {len(odds)} 场(含初盘/即时盘)\n")
+    print(f"水位数据(scoreOdds_bf.txt): {len(odds)} 场(全球, 含初盘/即时盘)\n")
 
-    # 2. 比分快照 + 盘口历史
+    # 2. 比分快照(全球)
     bf = fetch_bfdata()
-    future = [m for m in bf if m["status"] == "0"]
-    focus = filter_leagues(future, TITAN_LEAGUES)
+    future = [m for m in bf if m["status"] == "0"]  # 全球未来赛程
     hist = update_history(load_history(), future)
     save_history(hist)
+    print(f"全球未来赛程: {len(future)} 场(含水位对比 {len([m for m in future if m['match_id'] in odds_by_mid])} 场)\n")
 
-    # 3. 模型
+    # 3. 模型(仅七大联赛, 队名映射到英文才有)
     model = None
     try:
-        print("训练泊松模型(英超)...")
+        print("训练泊松模型(英超, 供能映射队名的场次算基本面)...")
         model = load_model("E0", "dc")
     except Exception as e:
         print(f"  模型训练失败: {e}")
 
     print("=" * 74)
-    print("增强投注建议 (初盘vs即时盘异动 + 水位变化 + 基本面共振)")
+    print("全球投注建议 (初盘vs即时盘异动 + 水位 + 基本面共振)")
     print("=" * 74)
 
     strong, weak, avoids = [], [], []
-    for m in focus:
+    for m in future:
         so = odds_by_mid.get(m["match_id"])
         # 横跳检测(长周期)
         recs = hist.get(m["match_id"], [])
@@ -188,7 +188,7 @@ def main():
         if ("小球" in dirs and "大球" in dirs) or ("主队" in dirs and "客队" in dirs):
             avoids.append((m, "盘口与水位方向矛盾(退盘却转热/升盘却转冷), 观望"))
             continue
-        # 基本面
+        # 基本面: 队名能映射才算模型, 否则用排名差
         lam = None
         probs = None
         h = TEAM_CN2EN.get(m["home"])
@@ -205,13 +205,24 @@ def main():
         if signals:
             (strong if direction in ("小球", "大球") else weak).append(entry)
 
-    # 输出
+    # 输出(按联赛分组)
+    def _by_league(entries, limit_per_league=3):
+        from collections import defaultdict, OrderedDict
+        grouped = defaultdict(list)
+        for e in entries:
+            grouped[e["m"]["league"]].append(e)
+        out = []
+        for lg in sorted(grouped, key=lambda x: -len(grouped[x])):
+            for e in grouped[lg][:limit_per_league]:
+                out.append((lg, e))
+        return out
+
     print("\n■ 强信号(盘口异动+基本面双线共振):")
     if not strong:
         print("  (暂无 —— 初盘与即时盘方向一致, 或无明显异动)")
-    for e in strong:
+    for lg, e in _by_league(strong):
         m, so = e["m"], e["so"]
-        print(f"  ★ {m['league']} {m['home']} vs {m['away']}")
+        print(f"  ★ [{lg}] {m['home']} vs {m['away']}")
         print(f"    盘口: 大小球 {so['ou_open'][1]}→{so['ou_live'][1]} | 亚盘 {so['ah_open'][1]}→{so['ah_live'][1]}")
         for d, desc in e["signals"]:
             print(f"     - {desc}")
@@ -226,18 +237,21 @@ def main():
     print("\n■ 单一异动参考:")
     if not weak:
         print("  (无)")
-    for e in weak[:12]:
+    for lg, e in _by_league(weak, limit_per_league=2):
         m = e["m"]
-        print(f"  · {m['league']} {m['home']} vs {m['away']} | " + " | ".join(d for d, _ in e["signals"]))
+        print(f"  · [{lg}] {m['home']} vs {m['away']} | " + " | ".join(d for d, _ in e["signals"]))
 
-    print("\n■ 避坑(纪律性放弃):")
+    print(f"\n■ 避坑(纪律性放弃, 共 {len(avoids)} 场):")
     if not avoids:
-        print("  (无震荡盘)")
-    for m, why in avoids:
-        print(f"  ✗ {m['league']} {m['home']} vs {m['away']} — {why}")
+        print("  (无)")
+    for m, why in avoids[:20]:
+        print(f"  ✗ [{m['league']}] {m['home']} vs {m['away']} — {why}")
+    if len(avoids) > 20:
+        print(f"  ... 另有 {len(avoids)-20} 场矛盾/震荡, 详见完整运行")
 
-    print("\n说明: 水位数据来自球探公开接口 scoreOdds_bf.txt, 初盘vs即时盘即时可得;")
-    print("      横跳检测依赖 main.py 调度积累的 odds_history.json。")
+    print("\n说明: 水位数据来自球探公开接口 scoreOdds_bf.txt, 全球比赛, 初盘vs即时盘即时可得;")
+    print("      横跳检测依赖 main.py 调度积累的 odds_history.json;")
+    print("      基本面(模型λ/波胆)仅七大联赛能映射队名的场次, 其余只看盘口异动+水位。")
 
 
 if __name__ == "__main__":
