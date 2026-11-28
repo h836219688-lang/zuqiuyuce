@@ -198,23 +198,23 @@ def upcoming_matches(hours=1):
     return out
 
 
-def started_matches(margin=10, window=5):
-    """找已开赛 margin 分钟左右(±window)的进行中比赛。
-    margin=10, window=5 → 开赛 5~15 分钟的比赛(现场信息已出, 滚球价值窗口)"""
+def pre_match_soon(margin=10, window=5):
+    """找还有 margin 分钟左右开赛的比赛(开赛前 ±window 分钟)。
+    margin=10, window=5 → 距开赛 5~15 分钟, 赛前黄金时刻(首发已公布/盘口走完/赔率稳定)"""
     bf = fetch_bfdata()
     now = datetime.now()
     out = []
     for m in bf:
-        if m["status"] not in ("1", "2", "3"):  # 上半场/中场/下半场 = 进行中
+        if m["status"] != "0":  # 只找未开赛
             continue
         try:
             hh, mm = m["kickoff"].split(":")
             kt = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-            if kt > now:
-                kt -= timedelta(days=1)
-            elapsed = (now - kt).total_seconds() / 60.0
-            if margin - window <= elapsed <= margin + window:
-                m["mins_played"] = int(elapsed)
+            if kt < now:
+                kt += timedelta(days=1)
+            delta = (kt - now).total_seconds() / 60.0  # 距开赛分钟
+            if margin - window <= delta <= margin + window:
+                m["mins_to"] = int(delta)
                 out.append(m)
         except (ValueError, AttributeError):
             continue
@@ -238,9 +238,7 @@ def is_qualified(ans, signals):
 
 
 def build_prompt(m, signals, weather, odds=None, referee=None, lineup=None):
-    lines = [f"比赛: {m['league']} {m['home']} vs {m['away']}"]
-    if m.get("mins_played") is not None:
-        lines.append(f"当前: 已开赛 {m['mins_played']} 分钟, 比分 {m.get('home_score','?')}:{m.get('away_score','?')} ({m.get('status_text','进行中')})")
+    lines = [f"比赛: {m['league']} {m['home']} vs {m['away']}, {m['mins_to']} 分钟后开赛"]
     lines.append(f"排名: 主{m['home_rank']} 客{m['away_rank']}")
     if odds and odds.get("h2h"):
         lines.append(f"Pinnacle赔率(独赢): {odds['h2h']}")
@@ -261,7 +259,7 @@ def build_prompt(m, signals, weather, odds=None, referee=None, lineup=None):
         lines.append(f"裁判: {referee}")
     if lineup:
         lines.append(f"首发: {lineup}")
-    lines.append("比赛已开赛, 请结合现场比分、盘口走势和赔率, 判断是否有值得下注的方向(大小球/胜负), "
+    lines.append("比赛即将开赛, 请结合盘口走势、赔率和天气, 判断是否有值得下注的方向(大小球/胜负), "
                  "给出明确倾向或直接说观望, 2-3句话, 不保证赢。")
     return "\n".join(lines)
 
@@ -327,9 +325,9 @@ def main():
     logf = open("scheduler.log", "a", encoding="utf-8")
     sys.stdout = _Tee(sys.stdout, logf)
 
-    upcoming = started_matches(margin=10, window=5)  # 开赛 5~15 分钟的比赛
+    upcoming = pre_match_soon(margin=10, window=5)  # 距开赛 5~15 分钟的比赛
     odds = {o["mid"]: o for o in fetch_score_odds()}
-    print(f"已开赛 10 分钟左右(5~15分钟)的比赛: {len(upcoming)} 场")
+    print(f"距开赛 10 分钟左右(5~15分钟)的比赛: {len(upcoming)} 场")
     print("=" * 74)
 
     results = []  # 收集分析结果用于推送
@@ -340,12 +338,13 @@ def main():
         weather = fetch_weather(*coords) if coords else None
         pinnacle = find_match_odds(m["league"], m["home"], m["away"])
         has_odds = bool(pinnacle and pinnacle.get("h2h"))
-        print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — 开赛 {m['mins_played']} 分钟 "
-              f"{m.get('home_score','?')}:{m.get('away_score','?')}")
+        print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — {m['mins_to']} 分钟后开赛")
         if has_odds:
             print(f"   赔率: 独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}")
         for d, desc in signals:
             print(f"   盘口: {desc}")
+        if weather and "error" not in weather:
+            print(f"   天气: {weather['desc']} {weather['temp']}°C 降水{weather['rain']}mm 风{weather['wind']}m/s")
         prompt = build_prompt(m, signals, weather, pinnacle)
         ans = ai_score(prompt) if os.environ.get("LLM_API_KEY") else None
         if ans:
@@ -354,8 +353,7 @@ def main():
         if is_qualified(ans, signals):
             results.append({
                 "home": m["home"], "away": m["away"], "league": m["league"],
-                "mins_to": f"开赛 {m['mins_played']} 分钟",
-                "score": f"{m.get('home_score','?')}:{m.get('away_score','?')}",
+                "mins_to": f"开赛前 {m['mins_to']} 分钟",
                 "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}" if has_odds else None),
                 "signals": [desc for _, desc in signals],
                 "weather": weather if weather and "error" not in weather else None,
@@ -365,7 +363,7 @@ def main():
             print("   [过滤] 打分未合格(观望/信号弱), 不推送")
 
     # 推送到企业微信
-    r = push_to_wecom(results, "开赛10分钟观察")
+    r = push_to_wecom(results, "开赛前10分钟推荐")
     print(f"\n推送结果: {r} | 合格 {len(results)} 场")
 
     if not os.environ.get("LLM_API_KEY"):
@@ -373,7 +371,7 @@ def main():
 
 
 def daemon_loop(interval=300):
-    """常驻模式: 每 interval 秒跑一次开赛10分钟观察(供云平台部署, 24小时不间断)"""
+    """常驻模式: 每 interval 秒跑一次开赛前10分钟推荐(供云平台部署, 24小时不间断)"""
     import time
     print(f"[daemon] 常驻模式启动, 每 {interval} 秒运行一次", flush=True)
     while True:
