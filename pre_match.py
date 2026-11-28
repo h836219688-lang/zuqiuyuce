@@ -25,6 +25,22 @@ from datetime import datetime, timedelta
 from titan007_data import fetch_bfdata, fetch_score_odds
 from betting_advice_v2 import analyze_odds
 from ensemble_recommend import load_env
+from betting_advice import TEAM_CN2EN
+from odds_api import fetch_parsed
+from value_bet import NAME_MAP
+
+# 球探联赛中文名 -> The Odds API sport key
+LEAGUE_TO_SPORT = {
+    "英超": "soccer_epl", "英冠": "soccer_england_championship",
+    "西甲": "soccer_spain_la_liga", "德甲": "soccer_germany_bundesliga",
+    "意甲": "soccer_italy_serie_a", "法甲": "soccer_france_ligue_one",
+    "荷甲": "soccer_netherlands_eredivisie", "葡超": "soccer_portugal_primeira_liga",
+    "日职联": "soccer_japan_j_league", "韩K联": "soccer_korea_kleague1",
+    "澳超": "soccer_australia_aleague", "美职业": "soccer_usa_mls",
+    "中超": "soccer_china_superleague", "巴甲": "soccer_brazil_campeonato",
+    "阿甲": "soccer_argentina_primera_division", "欧冠": "soccer_uefa_champs_league",
+    "土超": "soccer_turkey_super_league", "俄超": "soccer_russia_premier_league",
+}
 
 # 联赛 -> 城市坐标(近似, 天气用; 球探无城市字段, 按联赛所在国家主要城市)
 LEAGUE_COORDS = {
@@ -96,6 +112,42 @@ def fetch_weather(lat, lon):
         return {"error": str(e)}
 
 
+def to_odds_team(cn_name):
+    """球探中文名 -> The Odds API 英文名(经 football-data 缩写中转)"""
+    fd = TEAM_CN2EN.get(cn_name)
+    if not fd:
+        return None
+    return NAME_MAP.get(fd, fd)
+
+
+_odds_cache = {}
+
+
+def get_league_odds(league):
+    """按联赛拉 The Odds API 赔率(带缓存, 每月500请求要省)"""
+    sport = LEAGUE_TO_SPORT.get(league)
+    if not sport:
+        return []
+    if sport not in _odds_cache:
+        try:
+            _odds_cache[sport] = fetch_parsed(sport)
+        except Exception:
+            _odds_cache[sport] = []
+    return _odds_cache[sport]
+
+
+def find_match_odds(league, home_cn, away_cn):
+    """按队名匹配 The Odds API 的赔率"""
+    home_en = to_odds_team(home_cn)
+    away_en = to_odds_team(away_cn)
+    if not home_en or not away_en:
+        return None
+    for m in get_league_odds(league):
+        if m["home"] == home_en and m["away"] == away_en:
+            return m
+    return None
+
+
 def upcoming_matches(hours=1):
     """找未来 hours 小时内开赛的未开赛比赛"""
     bf = fetch_bfdata()
@@ -119,10 +171,16 @@ def upcoming_matches(hours=1):
     return out
 
 
-def build_prompt(m, signals, weather, referee=None, lineup=None):
+def build_prompt(m, signals, weather, odds=None, referee=None, lineup=None):
     lines = [f"比赛: {m['league']} {m['home']} vs {m['away']}, "
              f"{m['mins_to']} 分钟后开赛"]
     lines.append(f"排名: 主{m['home_rank']} 客{m['away_rank']}")
+    if odds and odds.get("h2h"):
+        lines.append(f"Pinnacle赔率(独赢): {odds['h2h']}")
+        if odds.get("spreads"):
+            lines.append(f"  让分盘: {odds['spreads']}")
+        if odds.get("totals"):
+            lines.append(f"  大小球: {odds['totals']}")
     if signals:
         lines.append("盘口走势(初盘→即时):")
         for d, desc in signals:
@@ -137,7 +195,7 @@ def build_prompt(m, signals, weather, referee=None, lineup=None):
     if lineup:
         lines.append(f"首发: {lineup}")
     lines.append("请综合以上信息, 给出谨慎的下注倾向(大小球/胜负方向), 2-3句话, "
-                 "不保证赢, 首发/裁判缺失时基于盘口和天气判断。")
+                 "结合赔率判断是否值得下注, 不保证赢。")
     return "\n".join(lines)
 
 
@@ -178,13 +236,15 @@ def main():
         signals = analyze_odds(so) if so else []
         coords = LEAGUE_COORDS.get(m["league"])
         weather = fetch_weather(*coords) if coords else None
-        # 裁判/首发: 免费源暂无, 留接入点
+        pinnacle = find_match_odds(m["league"], m["home"], m["away"])
         print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — {m['mins_to']} 分钟后开赛")
+        if pinnacle and pinnacle.get("h2h"):
+            print(f"   赔率: 独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}")
         for d, desc in signals:
             print(f"   盘口: {desc}")
         if weather and "error" not in weather:
             print(f"   天气: {weather['desc']} {weather['temp']}°C 降水{weather['rain']}mm 风{weather['wind']}m/s")
-        prompt = build_prompt(m, signals, weather)
+        prompt = build_prompt(m, signals, weather, pinnacle)
         if os.environ.get("LLM_API_KEY"):
             ans = ai_score(prompt)
             if ans:
