@@ -8,3 +8,11 @@ __pycache__/
 # 运行时数据(可选提交, 按需)
 # odds_history.json
 .odds_keys_pool.json
+
+# 运行时状态文件(不提交)
+pushed_matches.json
+case_library.json
+push_history.csv
+scheduler.log
+report_state.json
+*.bak

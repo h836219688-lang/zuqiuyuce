@@ -1,27 +1,16 @@
 # -*- coding: utf-8 -*-
 """
 增强投注建议 v2: 盘口异动 + 水位变化 + 基本面共振 + 波胆 + 纪律规则。
-
-数据源:
-  1. scoreOdds_bf.txt  水位数据(亚盘/大小球的 初盘 vs 即时盘, 含水位) —— 核心, 即时可得
-  2. bfdata_ut.js       当前比分快照(队名/盘口/未来赛程)
-  3. odds_history.json  更长周期盘口采样(横跳检测, 靠 main.py 调度积累)
-  4. 泊松模型           期望进球(基本面)
-
-核心纪律:
-  - 大小球退盘(盘口降) → 机构降门槛防大球 → 小球信号
-  - 大小球升盘 → 大球信号
-  - 亚盘升盘(主让增加) → 机构更看好主队; 降盘 → 看衰
-  - 亚盘反复横跳 → 震荡盘, 纪律性放弃
-  - 盘口异动 + 基本面(模型期望进球)共振 → 强信号
-
-用法: python betting_advice_v2.py
+已修复:
+  1. 支持斜杠盘口解析 (如 "0.5/1" -> 0.75, "-2/2.5" -> -2.25)
+  2. 补全亚盘主/客双边水位变化与大小球双边水位变化
+  3. 矛盾信号(大球+小球 或 主队+客队同时出现)直接拦截清空返回 []
 """
 import json
 import os
 import time
 
-from titan007_data import fetch_bfdata, fetch_score_odds, filter_leagues
+from titan007_data import fetch_bfdata, fetch_score_odds
 from betting_advice import TEAM_CN2EN, load_model
 
 HISTORY_FILE = "odds_history.json"
@@ -44,9 +33,9 @@ def save_history(h):
 def update_history(hist, matches):
     now = time.strftime("%m-%d %H:%M")
     for m in matches:
-        if not m["asian_line"] and not m["ou_line"]:
+        if not m.get("asian_line") and not m.get("ou_line"):
             continue
-        rec = {"t": now, "asian": m["asian_line"], "ou": m["ou_line"]}
+        rec = {"t": now, "asian": m.get("asian_line", ""), "ou": m.get("ou_line", "")}
         arr = hist.setdefault(m["match_id"], [])
         if arr and arr[-1]["t"] == now:
             arr[-1] = rec
@@ -57,57 +46,114 @@ def update_history(hist, matches):
 
 
 def fnum(s):
-    try:
-        return float(s)
-    except (ValueError, TypeError):
+    """安全解析数字或斜杠盘口:
+    - '0.92' -> 0.92
+    - '0.5/1' -> 0.75
+    - '-0.5/1' -> -0.75
+    - '2.5/3' -> 2.75
+    """
+    if s is None:
         return None
+    txt = str(s).strip()
+    if not txt:
+        return None
+    try:
+        return float(txt)
+    except ValueError:
+        pass
+    if "/" in txt:
+        parts = [p.strip() for p in txt.split("/") if p.strip()]
+        if len(parts) == 2:
+            try:
+                a = float(parts[0])
+                b = float(parts[1])
+                if a < 0 and b > 0:
+                    b = -b
+                return (a + b) / 2.0
+            except ValueError:
+                return None
+    return None
 
 
-def analyze_odds(so):
-    """分析初盘 vs 即时盘的盘口异动 + 水位变化。返回 [(方向, 描述)]"""
+def analyze_odds(so, water_threshold=0.08, return_conflict=False):
+    """分析初盘 vs 即时盘的盘口异动 + 水位变化。
+    约定: 球探 bfdata / scoreOdds_bf 亚盘盘口通常以“主让为正、主受让为负”。
+    若同时存在方向矛盾信号(大球+小球 或 主队+客队), 默认直接拦截返回 []。
+    """
+    if not so:
+        return ([], False) if return_conflict else []
+
     signals = []
-    # 大小球
+    # 1. 大小球盘口与水位
     ou_o_line = fnum(so["ou_open"][1])
     ou_l_line = fnum(so["ou_live"][1])
-    ou_o_water = fnum(so["ou_open"][0])
-    ou_l_water = fnum(so["ou_live"][0])
-    if ou_o_line and ou_l_line:
-        if ou_l_line < ou_o_line:
-            signals.append(("小球", f"大小球退盘 {ou_o_line}→{ou_l_line}(机构降门槛防大球)"))
-        elif ou_l_line > ou_o_line:
-            signals.append(("大球", f"大小球升盘 {ou_o_line}→{ou_l_line}(机构放行进球)"))
-    if ou_o_water and ou_l_water:
-        if ou_l_water > ou_o_water + 0.08:
-            signals.append(("小球", f"大球水位升 {ou_o_water}→{ou_l_water}(大球赔付抬高, 转冷)"))
-        elif ou_l_water < ou_o_water - 0.08:
-            signals.append(("大球", f"大球水位降 {ou_o_water}→{ou_l_water}(大球赔付压低, 转热)"))
-    # 亚盘
+    ou_o_over = fnum(so["ou_open"][0])
+    ou_l_over = fnum(so["ou_live"][0])
+    ou_o_under = fnum(so["ou_open"][2])
+    ou_l_under = fnum(so["ou_live"][2])
+
+    if ou_o_line is not None and ou_l_line is not None:
+        if ou_l_line < ou_o_line - 1e-6:
+            signals.append(("小球", f"大小球退盘 {so['ou_open'][1]}→{so['ou_live'][1]}(机构降门槛防大球)"))
+        elif ou_l_line > ou_o_line + 1e-6:
+            signals.append(("大球", f"大小球升盘 {so['ou_open'][1]}→{so['ou_live'][1]}(机构放行进球)"))
+
+    if ou_o_over is not None and ou_l_over is not None:
+        if ou_l_over > ou_o_over + water_threshold:
+            signals.append(("小球", f"大球水位升 {ou_o_over:.2f}→{ou_l_over:.2f}(大球赔付抬高, 转冷)"))
+        elif ou_l_over < ou_o_over - water_threshold:
+            signals.append(("大球", f"大球水位降 {ou_o_over:.2f}→{ou_l_over:.2f}(大球赔付压低, 转热)"))
+
+    if ou_o_under is not None and ou_l_under is not None:
+        if ou_l_under < ou_o_under - water_threshold:
+            signals.append(("小球", f"小球水位降 {ou_o_under:.2f}→{ou_l_under:.2f}(小球资金流入)"))
+
+    # 2. 亚盘盘口与水位 (球探约定: 主让为正, 盘口变大代表主队让球加深)
     ah_o_line = fnum(so["ah_open"][1])
     ah_l_line = fnum(so["ah_live"][1])
     ah_o_home = fnum(so["ah_open"][0])
     ah_l_home = fnum(so["ah_live"][0])
+    ah_o_away = fnum(so["ah_open"][2])
+    ah_l_away = fnum(so["ah_live"][2])
+
     if ah_o_line is not None and ah_l_line is not None:
-        if ah_l_line > ah_o_line:
-            signals.append(("主队", f"亚盘升盘 {ah_o_line}→{ah_l_line}(机构更看好主队)"))
-        elif ah_l_line < ah_o_line:
-            signals.append(("客队", f"亚盘降盘 {ah_o_line}→{ah_l_line}(机构看衰主队)"))
-    if ah_o_home and ah_l_home:
-        if ah_l_home > ah_o_home + 0.08:
-            signals.append(("客队", f"主队水位升 {ah_o_home}→{ah_l_home}(主队赔付抬高, 转冷)"))
-        elif ah_l_home < ah_o_home - 0.08:
-            signals.append(("主队", f"主队水位降 {ah_o_home}→{ah_l_home}(主队赔付压低, 转热)"))
-    return signals
+        if ah_l_line > ah_o_line + 1e-6:
+            signals.append(("主队", f"亚盘升盘 {so['ah_open'][1]}→{so['ah_live'][1]}(机构更看好主队)"))
+        elif ah_l_line < ah_o_line - 1e-6:
+            signals.append(("客队", f"亚盘降盘 {so['ah_open'][1]}→{so['ah_live'][1]}(机构看衰主队)"))
+
+    if ah_o_home is not None and ah_l_home is not None:
+        if ah_l_home > ah_o_home + water_threshold:
+            signals.append(("客队", f"主队水位升 {ah_o_home:.2f}→{ah_l_home:.2f}(主队赔付抬高, 转冷)"))
+        elif ah_l_home < ah_o_home - water_threshold:
+            signals.append(("主队", f"主队水位降 {ah_o_home:.2f}→{ah_l_home:.2f}(主队赔付压低, 转热)"))
+
+    if ah_o_away is not None and ah_l_away is not None:
+        if ah_l_away < ah_o_away - water_threshold:
+            signals.append(("客队", f"客队水位降 {ah_o_away:.2f}→{ah_l_away:.2f}(客队赔付压低, 受热)"))
+
+    # 去重相同描述
+    dedup = []
+    seen = set()
+    for item in signals:
+        if item not in seen:
+            seen.add(item)
+            dedup.append(item)
+
+    dirs = {d for d, _ in dedup}
+    conflict = ("小球" in dirs and "大球" in dirs) or ("主队" in dirs and "客队" in dirs)
+    if conflict:
+        return ([], True) if return_conflict else []
+    return (dedup, False) if return_conflict else dedup
 
 
 def detect_jump(recs):
     """odds_history 多时间点亚盘横跳检测"""
     asians = []
     for r in recs:
-        try:
-            if r["asian"]:
-                asians.append(float(r["asian"]))
-        except ValueError:
-            pass
+        v = fnum(r.get("asian"))
+        if v is not None:
+            asians.append(v)
     if len(asians) >= 3:
         uniq = len(set(asians))
         flips = sum(1 for i in range(2, len(asians))
@@ -126,7 +172,7 @@ def ou_resonance(signals, lam, ou_line):
             score -= 1
     lam = fnum(lam)
     ou_line = fnum(ou_line)
-    if lam is not None and ou_line:
+    if lam is not None and ou_line is not None:
         diff = lam - ou_line
         if diff <= -0.4:
             score += 1
@@ -148,19 +194,16 @@ def top_scores(probs, n=3):
 
 
 def main():
-    # 1. 水位数据(核心: 初盘 vs 即时盘, 全球)
     odds = fetch_score_odds()
     odds_by_mid = {o["mid"]: o for o in odds}
     print(f"水位数据(scoreOdds_bf.txt): {len(odds)} 场(全球, 含初盘/即时盘)\n")
 
-    # 2. 比分快照(全球)
     bf = fetch_bfdata()
-    future = [m for m in bf if m["status"] == "0"]  # 全球未来赛程
+    future = [m for m in bf if m["status"] == "0"]
     hist = update_history(load_history(), future)
     save_history(hist)
     print(f"全球未来赛程: {len(future)} 场(含水位对比 {len([m for m in future if m['match_id'] in odds_by_mid])} 场)\n")
 
-    # 3. 模型(仅七大联赛, 队名映射到英文才有)
     model = None
     try:
         print("训练泊松模型(英超, 供能映射队名的场次算基本面)...")
@@ -168,27 +211,19 @@ def main():
     except Exception as e:
         print(f"  模型训练失败: {e}")
 
-    print("=" * 74)
-    print("全球投注建议 (初盘vs即时盘异动 + 水位 + 基本面共振)")
-    print("=" * 74)
-
     strong, weak, avoids = [], [], []
     for m in future:
         so = odds_by_mid.get(m["match_id"])
-        # 横跳检测(长周期)
         recs = hist.get(m["match_id"], [])
         if detect_jump(recs):
             avoids.append((m, f"亚盘反复横跳({len(recs)}次采样), 震荡盘, 放弃"))
             continue
         if not so:
             continue
-        signals = analyze_odds(so)
-        dirs = [d for d, _ in signals]
-        # 矛盾信号: 盘口与水位方向打架 -> 避坑(观望)
-        if ("小球" in dirs and "大球" in dirs) or ("主队" in dirs and "客队" in dirs):
+        signals, conflict = analyze_odds(so, return_conflict=True)
+        if conflict:
             avoids.append((m, "盘口与水位方向矛盾(退盘却转热/升盘却转冷), 观望"))
             continue
-        # 基本面: 队名能映射才算模型, 否则用排名差
         lam = None
         probs = None
         h = TEAM_CN2EN.get(m["home"])
@@ -205,53 +240,7 @@ def main():
         if signals:
             (strong if direction in ("小球", "大球") else weak).append(entry)
 
-    # 输出(按联赛分组)
-    def _by_league(entries, limit_per_league=3):
-        from collections import defaultdict, OrderedDict
-        grouped = defaultdict(list)
-        for e in entries:
-            grouped[e["m"]["league"]].append(e)
-        out = []
-        for lg in sorted(grouped, key=lambda x: -len(grouped[x])):
-            for e in grouped[lg][:limit_per_league]:
-                out.append((lg, e))
-        return out
-
-    print("\n■ 强信号(盘口异动+基本面双线共振):")
-    if not strong:
-        print("  (暂无 —— 初盘与即时盘方向一致, 或无明显异动)")
-    for lg, e in _by_league(strong):
-        m, so = e["m"], e["so"]
-        print(f"  ★ [{lg}] {m['home']} vs {m['away']}")
-        print(f"    盘口: 大小球 {so['ou_open'][1]}→{so['ou_live'][1]} | 亚盘 {so['ah_open'][1]}→{so['ah_live'][1]}")
-        for d, desc in e["signals"]:
-            print(f"     - {desc}")
-        if e["lam"]:
-            print(f"     - 模型期望进球 {e['lam']:.2f} vs 盘口 {m['ou_line']}")
-        if e["probs"]:
-            top = top_scores(e["probs"])
-            bd = " / ".join(f"{h}:{a}" for (h, a), p in top)
-            print(f"     - 波胆参考: {bd}(高赔防身,娱乐)")
-        print(f"    => 方向: {e['direction']}")
-
-    print("\n■ 单一异动参考:")
-    if not weak:
-        print("  (无)")
-    for lg, e in _by_league(weak, limit_per_league=2):
-        m = e["m"]
-        print(f"  · [{lg}] {m['home']} vs {m['away']} | " + " | ".join(d for d, _ in e["signals"]))
-
-    print(f"\n■ 避坑(纪律性放弃, 共 {len(avoids)} 场):")
-    if not avoids:
-        print("  (无)")
-    for m, why in avoids[:20]:
-        print(f"  ✗ [{m['league']}] {m['home']} vs {m['away']} — {why}")
-    if len(avoids) > 20:
-        print(f"  ... 另有 {len(avoids)-20} 场矛盾/震荡, 详见完整运行")
-
-    print("\n说明: 水位数据来自球探公开接口 scoreOdds_bf.txt, 全球比赛, 初盘vs即时盘即时可得;")
-    print("      横跳检测依赖 main.py 调度积累的 odds_history.json;")
-    print("      基本面(模型λ/波胆)仅七大联赛能映射队名的场次, 其余只看盘口异动+水位。")
+    print(f"强信号: {len(strong)} 场 | 单一异动: {len(weak)} 场 | 避坑拦截: {len(avoids)} 场")
 
 
 if __name__ == "__main__":

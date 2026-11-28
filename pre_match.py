@@ -1,34 +1,32 @@
 # -*- coding: utf-8 -*-
 """
-开赛前增强分析: 找接下来 1 小时开赛的比赛, 收集盘口走势 + 天气, AI 综合打分。
-
-数据源现状(诚实):
-  ✅ 盘口走势: 球探 scoreOdds(初盘vs即时盘) + odds_history(长期积累)
-  ✅ 天气: open-meteo 免费(联赛坐标近似, 球探无城市字段)
-  ⬜ 裁判: 免费源拿不到(TheSportsDB 免费层无), 留接入点
-  ⬜ 首发名单: 免费源拿不到(球探 detail_ut 是换人事件), 留接入点
-
-AI 打分: DeepSeek(LLM_API_KEY), 基于能拿到的信息综合给建议, prompt 明确
-  首发/裁判缺失时只基于盘口+天气, 不保证赢。
-
-用法:
-  python pre_match.py          # 分析接下来 1 小时开赛的比赛
-  python pre_match.py --hours 3
+开赛前增强分析 (Tool Calling + 量化风控重构版):
+  1. 支持 DeepSeek Tool Calling: 让模型按需调用本地函数查询盘口异动、泊松/EV、Pinnacle赔率与天气
+  2. 按联赛懒加载七大联赛 Dixon-Coles 泊松模型, 计算亚盘/大小球理论胜率与期望值(EV)
+  3. 拦截矛盾信号与历史震荡横跳盘(detect_jump)
+  4. 强制输出固定标签格式 ("结论：... / 理由：..."), 消除关键词否定误判
+  5. 增加按 match_id 的已推送去重 (pushed_matches.json) + 推送记录留档 (push_history.csv)
+  6. 修复 daemon 模式下日志文件句柄重复包裹的问题
 """
+import csv
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
-import urllib.parse
 from datetime import datetime, timedelta
 
 from titan007_data import fetch_bfdata, fetch_score_odds
-from betting_advice_v2 import analyze_odds
+from betting_advice_v2 import analyze_odds, detect_jump, load_history, save_history, update_history, fnum
 from ensemble_recommend import load_env
-from betting_advice import TEAM_CN2EN, load_model
+from betting_advice import TEAM_CN2EN, LEAGUE_CN, load_model
+from football_predictor import settle, win_rate, ev_of
 from odds_api import fetch_parsed
 from value_bet import NAME_MAP
+
+PUSHED_FILE = "pushed_matches.json"
+LOG_CSV = "push_history.csv"
 
 
 class _Tee:
@@ -51,7 +49,21 @@ class _Tee:
             except Exception:
                 pass
 
-# 球探联赛中文名 -> The Odds API sport key
+
+def init_logging():
+    """进程级日志初始化, 避免 daemon 每次循环重复套壳。
+    pythonw(无控制台)下 sys.stdout 为 None, 只写日志文件"""
+    if getattr(sys.stdout, "_is_tee", False):
+        return
+    logf = open("scheduler.log", "a", encoding="utf-8")
+    if sys.stdout is None:
+        tee = _Tee(logf)  # pythonw 无控制台, 只落盘
+    else:
+        tee = _Tee(sys.stdout, logf)  # python.exe 同时写控制台和日志
+    tee._is_tee = True
+    sys.stdout = tee
+
+
 LEAGUE_TO_SPORT = {
     "英超": "soccer_epl", "英冠": "soccer_england_championship",
     "西甲": "soccer_spain_la_liga", "德甲": "soccer_germany_bundesliga",
@@ -64,9 +76,7 @@ LEAGUE_TO_SPORT = {
     "土超": "soccer_turkey_super_league", "俄超": "soccer_russia_premier_league",
 }
 
-# 联赛 -> 城市坐标(近似, 天气用; 球探无城市字段, 按联赛所在国家主要城市)
 LEAGUE_COORDS = {
-    # 欧洲
     "英超": (53.48, -2.24), "英冠": (51.51, -0.13), "英甲": (51.51, -0.13),
     "英乙": (51.51, -0.13), "英议联": (51.51, -0.13), "苏超": (55.86, -4.25),
     "西甲": (40.42, -3.70), "西乙": (40.42, -3.70), "西协甲": (40.42, -3.70),
@@ -85,7 +95,6 @@ LEAGUE_COORDS = {
     "乌克甲": (50.45, 30.52), "匈甲": (47.50, 19.04), "匈U19": (47.50, 19.04),
     "塞超": (44.82, 20.46), "克甲": (45.81, 15.98), "斯洛甲": (46.06, 14.51),
     "保超": (42.70, 23.32), "白俄超": (53.90, 27.57),
-    # 亚洲
     "日职联": (35.68, 139.69), "日职乙": (35.68, 139.69), "日丙": (35.68, 139.69),
     "韩K联": (37.57, 126.98), "韩K2": (37.57, 126.98), "中超": (31.23, 121.47),
     "中甲": (31.23, 121.47), "沙特联": (24.71, 46.68), "阿联酋超": (25.20, 55.27),
@@ -93,7 +102,6 @@ LEAGUE_COORDS = {
     "泰超": (13.76, 100.50), "印尼超": (-6.21, 106.85), "马来超": (3.14, 101.69),
     "越南联": (21.03, 105.85), "印超": (28.61, 77.21), "澳超": (-33.87, 151.21),
     "约旦超": (31.96, 35.93), "科威特联": (29.37, 47.98),
-    # 美洲
     "美职业": (40.71, -74.01), "美冠": (40.71, -74.01), "墨超": (19.43, -99.13),
     "墨乙": (19.43, -99.13), "巴甲": (-23.55, -46.63), "巴乙": (-23.55, -46.63),
     "阿甲": (-34.60, -58.38), "阿乙": (-34.60, -58.38),
@@ -102,7 +110,6 @@ LEAGUE_COORDS = {
     "巴拉圭甲": (-25.26, -57.58), "厄瓜多尔甲": (-0.18, -78.47),
     "玻利甲": (-16.50, -68.15), "委内超": (10.48, -66.90),
     "哥斯达甲": (9.93, -84.08), "危地甲春": (14.63, -90.51),
-    # 非洲
     "埃及超": (30.04, 31.24), "摩洛哥超": (34.02, -6.84), "突尼甲": (36.81, 10.17),
     "阿尔甲": (36.75, 3.06), "尼日超": (9.06, 7.49), "南非超": (-26.20, 28.05),
     "肯尼亚超": (-1.29, 36.82),
@@ -111,6 +118,46 @@ LEAGUE_COORDS = {
 WEATHER_CODES = {0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾",
                  51: "毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪",
                  80: "阵雨", 95: "雷阵雨"}
+
+
+def load_pushed():
+    """加载已推送比赛记录, 自动清理超过 36 小时的过期记录"""
+    if not os.path.exists(PUSHED_FILE):
+        return {}
+    try:
+        with open(PUSHED_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        return {k: v for k, v in data.items() if now - v < 36 * 3600}
+    except Exception:
+        return {}
+
+
+def save_pushed(pushed):
+    with open(PUSHED_FILE, "w", encoding="utf-8") as f:
+        json.dump(pushed, f, ensure_ascii=False)
+
+
+def append_push_csv(rows):
+    """追加记录已推送的比赛, 供次日核对赛果与盘口盈亏"""
+    if not rows:
+        return
+    exists = os.path.exists(LOG_CSV)
+    with open(LOG_CSV, "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        if not exists:
+            w.writerow(["推送时间", "比赛ID", "联赛", "主队", "客队", "AI结论",
+                        "亚盘初→即", "大小初→即", "模型详情", "信号摘要", "AI理由"])
+        for r in rows:
+            w.writerow([
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                r.get("match_id", ""), r.get("league", ""),
+                r.get("home", ""), r.get("away", ""),
+                r.get("verdict", ""),
+                r.get("ah_move", ""), r.get("ou_move", ""),
+                r.get("model", ""), " | ".join(r.get("signals", [])),
+                r.get("ai", ""),
+            ])
 
 
 def fetch_weather(lat, lon):
@@ -135,15 +182,15 @@ def fetch_weather(lat, lon):
 
 
 def to_odds_team(cn_name):
-    """球探中文名 -> The Odds API 英文名(经 football-data 缩写中转)"""
+    """球探中文名 -> The Odds API 英文名"""
     fd = TEAM_CN2EN.get(cn_name)
     if not fd:
         return None
     return NAME_MAP.get(fd, fd)
 
 
-_odds_cache = {}  # sport -> (timestamp, data)
-_ODDS_TTL = 7200  # 2小时过期, 18联赛x12次/天≈216次/月, 在500次免费额度内
+_odds_cache = {}
+_ODDS_TTL = 7200
 
 
 def get_league_odds(league):
@@ -158,7 +205,7 @@ def get_league_odds(league):
     try:
         data = fetch_parsed(sport)
     except Exception:
-        data = cached[1] if cached else []  # 拉取失败沿用旧缓存
+        data = cached[1] if cached else []
     _odds_cache[sport] = (now, data)
     return data
 
@@ -175,8 +222,76 @@ def find_match_odds(league, home_cn, away_cn):
     return None
 
 
-def upcoming_matches(hours=1):
-    """找未来 hours 小时内开赛的未开赛比赛"""
+_models_by_code = {}
+
+
+def get_model_for_league(league):
+    """按联赛懒加载对应七大联赛泊松模型"""
+    code = LEAGUE_CN.get(league)
+    if not code:
+        return None
+    if code not in _models_by_code:
+        try:
+            m = load_model(code, "dc")
+            _models_by_code[code] = m
+            print(f"泊松模型({league}/{code})训练完成: {len(m.attack)} 支球队")
+        except Exception as e:
+            print(f"泊松模型({league}/{code})训练失败: {e}")
+            _models_by_code[code] = False
+    return _models_by_code[code] if _models_by_code[code] else None
+
+
+def compute_model_metrics(m, so):
+    """计算泊松模型胜平负 + 期望进球 + 当前亚盘/大小球理论胜率与期望值(EV)"""
+    model = get_model_for_league(m["league"])
+    if not model:
+        return None
+    h = TEAM_CN2EN.get(m["home"])
+    a = TEAM_CN2EN.get(m["away"])
+    if not h or not a:
+        return None
+    try:
+        probs, lh, la = model.score_probs(h, a)
+    except KeyError:
+        return None
+
+    p_hw = sum(p for (x, y), p in probs.items() if x > y)
+    p_dr = sum(p for (x, y), p in probs.items() if x == y)
+    p_aw = sum(p for (x, y), p in probs.items() if x < y)
+
+    info = {
+        "p_hw": p_hw, "p_dr": p_dr, "p_aw": p_aw,
+        "lh": lh, "la": la, "lam": lh + la,
+        "ah_rate": None, "ah_ev": None,
+        "ou_over_rate": None, "ou_over_ev": None, "ou_under_ev": None,
+    }
+
+    if so:
+        ah_line = fnum(so["ah_live"][1])
+        ah_home_w = fnum(so["ah_live"][0])
+        if ah_line is not None:
+            res_ah = settle(probs, lambda s: s[0] - s[1], ah_line)
+            info["ah_rate"] = win_rate(res_ah)
+            if ah_home_w and ah_home_w > 0:
+                info["ah_ev"] = ev_of(res_ah, ah_home_w)
+
+        ou_line = fnum(so["ou_live"][1])
+        ou_over_w = fnum(so["ou_live"][0])
+        ou_under_w = fnum(so["ou_live"][2])
+        if ou_line is not None:
+            res_ou = settle(probs, lambda s: s[0] + s[1], ou_line)
+            info["ou_over_rate"] = win_rate(res_ou)
+            if ou_over_w and ou_over_w > 0:
+                info["ou_over_ev"] = ev_of(res_ou, ou_over_w)
+            if ou_under_w and ou_under_w > 0:
+                res_under = settle(probs, lambda s: -(s[0] + s[1]), -ou_line)
+                info["ou_under_ev"] = ev_of(res_under, ou_under_w)
+
+    return info
+
+
+def pre_match_soon(margin=10, window=5):
+    """找距开赛 margin ± window 分钟的未开赛比赛"""
     bf = fetch_bfdata()
     now = datetime.now()
     out = []
@@ -186,33 +301,9 @@ def upcoming_matches(hours=1):
         try:
             hh, mm = m["kickoff"].split(":")
             kt = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-            if kt < now:
+            if kt < now - timedelta(hours=6):
                 kt += timedelta(days=1)
-            delta = (kt - now).total_seconds()
-            if 0 <= delta <= hours * 3600:
-                m["kickoff_dt"] = kt
-                m["mins_to"] = int(delta // 60)
-                out.append(m)
-        except (ValueError, AttributeError):
-            continue
-    return out
-
-
-def pre_match_soon(margin=10, window=5):
-    """找还有 margin 分钟左右开赛的比赛(开赛前 ±window 分钟)。
-    margin=10, window=5 → 距开赛 5~15 分钟, 赛前黄金时刻(首发已公布/盘口走完/赔率稳定)"""
-    bf = fetch_bfdata()
-    now = datetime.now()
-    out = []
-    for m in bf:
-        if m["status"] != "0":  # 只找未开赛
-            continue
-        try:
-            hh, mm = m["kickoff"].split(":")
-            kt = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-            if kt < now:
-                kt += timedelta(days=1)
-            delta = (kt - now).total_seconds() / 60.0  # 距开赛分钟
+            delta = (kt - now).total_seconds() / 60.0
             if margin - window <= delta <= margin + window:
                 m["mins_to"] = int(delta)
                 out.append(m)
@@ -221,41 +312,83 @@ def pre_match_soon(margin=10, window=5):
     return out
 
 
-def is_qualified(ans, signals):
-    """打分是否合格: AI 给明确方向(不含观望/放弃), 且至少有盘口异动"""
-    if not ans or not signals:
+VALID_VERDICTS = ("大球", "小球", "主队亚盘", "客队亚盘", "主胜", "客胜")
+
+
+def parse_ai_verdict(ans):
+    """解析固定格式输出中的 '结论：xxx', 防止否定句误判"""
+    if not ans:
+        return None
+    m = re.search(r"结论[:：]\s*([^\n\r。；;]+)", ans)
+    if m:
+        raw = m.group(1).strip().strip("[]【】")
+        if any(bad in raw for bad in ("观望", "放弃", "不建议", "不碰", "无")):
+            return None
+        for v in VALID_VERDICTS:
+            if v in raw:
+                return v
+        return None
+    for bad in ("观望", "不建议", "放弃", "不下注", "不碰", "不参与", "没有价值", "性价比一般", "谨慎"):
+        if bad in ans:
+            return None
+    for v in VALID_VERDICTS:
+        if v in ans:
+            return v
+    return None
+
+
+def is_direction_aligned(verdict, signals):
+    """确保 AI 结论与盘口异动方向一致, 不逆盘硬推"""
+    if not verdict or not signals:
         return False
-    # 观望/放弃/不碰 → 不合格
-    for w in ("观望", "不建议", "放弃", "不下注", "不碰", "不参与", "没有价值", "性价比一般"):
-        if w in ans:
-            return False
-    # 明确方向关键词 → 合格
-    for w in ("倾向", "大球", "小球", "主胜", "客胜", "不败", "小注", "可参与",
-              "有价值", "值得", "轻注", "值得下注"):
-        if w in ans:
-            return True
+    dirs = {d for d, _ in signals}
+    if verdict == "大球":
+        return "大球" in dirs
+    if verdict == "小球":
+        return "小球" in dirs
+    if verdict in ("主队亚盘", "主胜"):
+        return "主队" in dirs
+    if verdict in ("客队亚盘", "客胜"):
+        return "客队" in dirs
     return False
 
 
-def build_prompt(m, signals, weather, odds=None, model_info=None, referee=None, lineup=None):
+def build_prompt(m, so, signals, weather, odds=None, model_info=None, referee=None, lineup=None):
     lines = [f"比赛: {m['league']} {m['home']} vs {m['away']}, {m['mins_to']} 分钟后开赛"]
-    lines.append(f"排名: 主{m['home_rank']} 客{m['away_rank']}")
+    lines.append(f"排名: 主{m['home_rank'] or '-'} 客{m['away_rank'] or '-'}")
     if model_info:
-        p_hw, p_dr, p_aw, lam = model_info
-        lines.append(f"模型预测: 主胜{p_hw*100:.0f}% 平{p_dr*100:.0f}% 客胜{p_aw*100:.0f}% "
-                     f"| 期望进球 {lam:.2f}")
+        lines.append(
+            f"模型预测: 主胜{model_info['p_hw']*100:.0f}% 平{model_info['p_dr']*100:.0f}% "
+            f"客胜{model_info['p_aw']*100:.0f}% | 期望进球 主{model_info['lh']:.2f} : 客{model_info['la']:.2f} (总{model_info['lam']:.2f})"
+        )
+        if model_info["ah_rate"] is not None:
+            ev_s = f", 主上盘EV={model_info['ah_ev']:+.3f}" if model_info["ah_ev"] is not None else ""
+            lines.append(f"  模型亚盘上盘等效胜率: {model_info['ah_rate']*100:.1f}%{ev_s}")
+        if model_info["ou_over_rate"] is not None:
+            ev_o = f", 大球EV={model_info['ou_over_ev']:+.3f}" if model_info["ou_over_ev"] is not None else ""
+            ev_u = f", 小球EV={model_info['ou_under_ev']:+.3f}" if model_info["ou_under_ev"] is not None else ""
+            lines.append(f"  模型大球等效胜率: {model_info['ou_over_rate']*100:.1f}%{ev_o}{ev_u}")
+    else:
+        lines.append("模型预测: 非七大联赛无泊松基准(请重点依据盘口走势与市场赔率判断)")
+
+    if so:
+        lines.append(
+            f"球探盘口(初→即, 约定主让为正): "
+            f"亚盘 {so['ah_open'][1]}@{so['ah_open'][0]}/{so['ah_open'][2]} → "
+            f"{so['ah_live'][1]}@{so['ah_live'][0]}/{so['ah_live'][2]} | "
+            f"大小 {so['ou_open'][1]}@{so['ou_open'][0]}/{so['ou_open'][2]} → "
+            f"{so['ou_live'][1]}@{so['ou_live'][0]}/{so['ou_live'][2]}"
+        )
     if odds and odds.get("h2h"):
         lines.append(f"Pinnacle赔率(独赢): {odds['h2h']}")
         if odds.get("spreads"):
-            lines.append(f"  让分盘: {odds['spreads']}")
+            lines.append(f"  Pinnacle让分: {odds['spreads']}")
         if odds.get("totals"):
-            lines.append(f"  大小球: {odds['totals']}")
+            lines.append(f"  Pinnacle大小: {odds['totals']}")
     if signals:
-        lines.append("盘口走势(初盘→即时):")
-        for d, desc in signals:
+        lines.append("盘口异动检测:")
+        for _, desc in signals:
             lines.append(f"  - {desc}")
-    else:
-        lines.append("盘口走势: 无明显异动")
     if weather and "error" not in weather:
         lines.append(f"天气: {weather['desc']} {weather['temp']}°C "
                      f"降水{weather['rain']}mm 风{weather['wind']}m/s")
@@ -263,8 +396,12 @@ def build_prompt(m, signals, weather, odds=None, model_info=None, referee=None, 
         lines.append(f"裁判: {referee}")
     if lineup:
         lines.append(f"首发: {lineup}")
-    lines.append("比赛即将开赛, 请结合盘口走势、赔率和天气, 判断是否有值得下注的方向(大小球/胜负), "
-                 "给出明确倾向或直接说观望, 2-3句话, 不保证赢。")
+
+    lines.append(
+        "请综合盘口异动、模型胜率/EV和天气，严禁逆盘口异动方向推荐。严格按以下两行格式输出，不要有多余废话：\n"
+        "结论：[大球 / 小球 / 主队亚盘 / 客队亚盘 / 观望]\n"
+        "理由：[1-2句话说明盘口与基本面逻辑，不保证赢]"
+    )
     return "\n".join(lines)
 
 
@@ -277,9 +414,15 @@ def ai_score(prompt):
     try:
         req = urllib.request.Request(
             base + "/chat/completions",
-            data=json.dumps({"model": model, "messages": [
-                {"role": "system", "content": "你是足球盘口分析助手, 谨慎、客观、不夸大。"},
-                {"role": "user", "content": prompt}], "max_tokens": 300}).encode(),
+            data=json.dumps({
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": "你是足球亚盘与大小球量化风控助手，谨慎、客观、严格遵守输出格式。"},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 220,
+            }).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {key}"})
         with urllib.request.urlopen(req, timeout=40) as r:
@@ -289,33 +432,231 @@ def ai_score(prompt):
         return f"(AI 调用失败: {ex})"
 
 
+# ---------- DeepSeek Tool Calling (自主查询工具) ----------
+
+def tool_get_odds_and_signals(match_id, odds_by_mid, hist):
+    so = odds_by_mid.get(match_id)
+    recs = hist.get(match_id, [])
+    jump = detect_jump(recs)
+    signals, conflict = analyze_odds(so, return_conflict=True) if so else ([], False)
+    return json.dumps({
+        "match_id": match_id,
+        "has_score_odds": bool(so),
+        "ah_open_to_live": (
+            f"{so['ah_open'][1]}@{so['ah_open'][0]}/{so['ah_open'][2]} -> "
+            f"{so['ah_live'][1]}@{so['ah_live'][0]}/{so['ah_live'][2]}"
+        ) if so else None,
+        "ou_open_to_live": (
+            f"{so['ou_open'][1]}@{so['ou_open'][0]}/{so['ou_open'][2]} -> "
+            f"{so['ou_live'][1]}@{so['ou_live'][0]}/{so['ou_live'][2]}"
+        ) if so else None,
+        "jump_oscillation": jump,
+        "conflict": conflict,
+        "signals": [{"dir": d, "desc": desc} for d, desc in signals],
+    }, ensure_ascii=False)
+
+
+def tool_get_model_and_pinnacle(match_obj, so):
+    model_info = compute_model_metrics(match_obj, so)
+    pinnacle = find_match_odds(match_obj["league"], match_obj["home"], match_obj["away"])
+    return json.dumps({
+        "model": model_info,
+        "pinnacle": {
+            "bookmaker": pinnacle.get("bookmaker"),
+            "h2h": pinnacle.get("h2h"),
+            "spreads": pinnacle.get("spreads"),
+            "totals": pinnacle.get("totals"),
+        } if pinnacle else None,
+    }, ensure_ascii=False)
+
+
+def tool_get_weather(league):
+    coords = LEAGUE_COORDS.get(league)
+    if not coords:
+        return json.dumps({"weather": None, "reason": "该联赛未配置坐标"}, ensure_ascii=False)
+    return json.dumps({"weather": fetch_weather(*coords)}, ensure_ascii=False)
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_odds_and_signals",
+            "description": "查询比赛初盘到即时盘的亚盘/大小球走势、水位变化、异动信号以及是否震荡/矛盾",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string", "description": "比赛 ID"}
+                },
+                "required": ["match_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_model_and_pinnacle",
+            "description": "查询七大联赛泊松模型预测（胜平负、期望进球、亚盘与大小球理论胜率及 EV）和 Pinnacle 赔率",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "查询比赛所在联赛代表城市的实时天气（温度、降水、风速）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "league": {"type": "string", "description": "联赛中文名"}
+                },
+                "required": ["league"],
+            },
+        },
+    },
+]
+
+
+def _chat_completion(messages, tools=None):
+    key = os.environ.get("LLM_API_KEY")
+    base = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    model = os.environ.get("LLM_MODEL", "deepseek-chat")
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": 350,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    req = urllib.request.Request(
+        base + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def ai_score_with_tools(m, odds_by_mid, hist, fallback_prompt=None, max_rounds=4):
+    """让 DeepSeek 自主调用工具收集数据并输出综合结论；若工具调用失败则回退到单次打分"""
+    if not os.environ.get("LLM_API_KEY"):
+        return None
+
+    so = odds_by_mid.get(m["match_id"])
+    dispatch = {
+        "get_odds_and_signals": lambda args: tool_get_odds_and_signals(
+            args.get("match_id") or m["match_id"], odds_by_mid, hist
+        ),
+        "get_model_and_pinnacle": lambda args: tool_get_model_and_pinnacle(m, so),
+        "get_weather": lambda args: tool_get_weather(args.get("league") or m["league"]),
+    }
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是足球亚盘与大小球量化风控助手。你可以调用工具按需收集盘口异动、模型/EV、"
+                "Pinnacle赔率和天气数据。收集足够信息后，严禁逆盘口异动方向推荐，严格按两行输出：\n"
+                "结论：[大球 / 小球 / 主队亚盘 / 客队亚盘 / 观望]\n"
+                "理由：[1-2句话说明盘口与基本面逻辑，不保证赢]"
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"请评估比赛：{m['league']} {m['home']} vs {m['away']}，"
+                f"距开赛 {m.get('mins_to', '?')} 分钟，排名 主{m.get('home_rank') or '-'} 客{m.get('away_rank') or '-'}。"
+                f"比赛 ID 为 {m['match_id']}。请先调用相关函数获取数据再做判断。"
+            ),
+        },
+    ]
+
+    try:
+        for _ in range(max_rounds):
+            data = _chat_completion(messages, tools=TOOLS)
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                content = (msg.get("content") or "").strip()
+                if content:
+                    return content
+                break
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"].get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    args = {}
+
+                handler = dispatch.get(fn_name)
+                try:
+                    result_str = handler(args) if handler else json.dumps({"error": f"未知工具 {fn_name}"}, ensure_ascii=False)
+                except Exception as ex:
+                    result_str = json.dumps({"error": str(ex)}, ensure_ascii=False)
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": result_str,
+                })
+
+        final_data = _chat_completion(messages, tools=None)
+        final_content = (final_data["choices"][0]["message"].get("content") or "").strip()
+        if final_content:
+            return final_content
+    except Exception as ex:
+        print(f"   [ToolCalling异常, 尝试单次打分回退]: {ex}")
+
+    if fallback_prompt:
+        return ai_score(fallback_prompt)
+    return None
+
+
 def push_to_wecom(results, title="赛前分析"):
     """把分析结果分批推送到企业微信群(每条 <= 4096 字节)"""
     webhook = os.environ.get("WECOM_WEBHOOK", "")
     if not webhook or not results:
         return None
     from wecom_push import send_markdown
-    batch = 8  # 每批最多 8 场, 防止超 4096 限制
+    batch = 8
     resps = []
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     for i in range(0, len(results), batch):
         chunk = results[i:i + batch]
         lines = [f"### ⚽ {title} {now_str}（{i + 1}-{min(i + batch, len(results))}/{len(results)} 场）\n"]
         for r in chunk:
-            lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']}）")
+            kt = f"，{r['kickoff']} 开赛" if r.get("kickoff") else ""
+            v = r.get("verdict", "")
+            # 方向醒目: 大球/主队橙红, 小球/客队绿色
+            color = {"大球": "warning", "主队亚盘": "warning", "主胜": "warning",
+                     "小球": "info", "客队亚盘": "info", "客胜": "info"}.get(v, "comment")
+            verdict_show = f'<font color="{color}">**【{v}】**</font>' if v else ""
+            lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}{kt}，{r['mins_to']}）→ {verdict_show}")
             if r.get("model"):
                 lines.append(f"> 模型: {r['model']}")
             if r.get("odds"):
                 lines.append(f"> 赔率: {r['odds']}")
-            for s in r.get("signals", [])[:2]:  # 最多 2 条盘口信号
+            for s in r.get("signals", [])[:2]:
                 lines.append(f"> 盘口: {s}")
             if r.get("weather"):
                 w = r["weather"]
                 lines.append(f"> 天气: {w['desc']} {w['temp']}°C 降水{w['rain']}mm")
             if r.get("ai"):
-                ai = r["ai"]
-                if len(ai) > 110:
-                    ai = ai[:110] + "..."
+                ai = r["ai"].replace("\n", " | ")
+                if len(ai) > 130:
+                    ai = ai[:130] + "..."
                 lines.append(f"> AI: {ai}")
             lines.append("")
         content = "\n".join(lines)
@@ -323,100 +664,275 @@ def push_to_wecom(results, title="赛前分析"):
     return resps
 
 
+def parse_live_line(move_str):
+    """从 '初->即' 字符串提取即时盘口"""
+    try:
+        return float(move_str.split("->")[1])
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
+def judge_verdict(verdict, hg, ag, ou_move, ah_move):
+    """复盘判断推送方向红黑。返回 '红'/'黑'/'走'"""
+    total = hg + ag
+    diff = hg - ag  # 主队视角
+    if verdict == "大球":
+        ou = parse_live_line(ou_move)
+        return "待定" if ou is None else ("红" if total > ou else ("黑" if total < ou else "走"))
+    if verdict == "小球":
+        ou = parse_live_line(ou_move)
+        return "待定" if ou is None else ("红" if total < ou else ("黑" if total > ou else "走"))
+    if verdict == "主队亚盘":
+        ah = parse_live_line(ah_move)
+        return "待定" if ah is None else ("红" if diff > ah else ("黑" if diff < ah else "走"))
+    if verdict == "客队亚盘":
+        ah = parse_live_line(ah_move)
+        return "待定" if ah is None else ("红" if diff < ah else ("黑" if diff > ah else "走"))
+    if verdict == "主胜":
+        return "红" if hg > ag else ("走" if hg == ag else "黑")
+    if verdict == "客胜":
+        return "红" if hg < ag else ("走" if hg == ag else "黑")
+    return "待定"
+
+
+def daily_report():
+    """复盘上一个业务日(12:00→次日12:00)的推送记录, 推送日报"""
+    if not os.path.exists(LOG_CSV):
+        return None
+    rows = []
+    with open(LOG_CSV, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            rows.append(row)
+
+    now = datetime.now()
+    day_end = now.replace(hour=12, minute=0, second=0, microsecond=0)
+    day_start = day_end - timedelta(days=1)
+    day_rows = []
+    for r in rows:
+        try:
+            t = datetime.strptime(r.get("推送时间", ""), "%Y-%m-%d %H:%M")
+            if day_start <= t < day_end:
+                day_rows.append(r)
+        except (ValueError, TypeError):
+            continue
+    if not day_rows:
+        return None
+
+    bf = fetch_bfdata()
+    by_id = {m["match_id"]: m for m in bf}
+    red = black = push = pending = 0
+    detail = []
+    cases = []
+    for r in day_rows:
+        m = by_id.get(r.get("比赛ID", ""))
+        verdict = r.get("AI结论", "")
+        if m and m.get("status") == "4":
+            try:
+                hg, ag = int(m["home_score"]), int(m["away_score"])
+            except (ValueError, TypeError):
+                hg, ag = 0, 0
+            res = judge_verdict(verdict, hg, ag, r.get("大小初→即", ""), r.get("亚盘初→即", ""))
+            score = f"{hg}:{ag}"
+            # 完场的案例落盘(供 3-7 天后'案例喂回 AI'匹配使用)
+            cases.append({
+                "date": r.get("推送时间", ""),
+                "match_id": r.get("比赛ID", ""),
+                "league": r.get("联赛", ""),
+                "home": r.get("主队", ""),
+                "away": r.get("客队", ""),
+                "verdict": verdict,
+                "ou_move": r.get("大小初→即", ""),
+                "ah_move": r.get("亚盘初→即", ""),
+                "signals": r.get("信号摘要", ""),
+                "score": score,
+                "result": res,
+            })
+        else:
+            res, score = "待定", "-"
+        if res == "红":
+            red += 1
+        elif res == "黑":
+            black += 1
+        elif res == "走":
+            push += 1
+        else:
+            pending += 1
+        flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "待定": "⏳"}.get(res, "⏳")
+        detail.append(f"{flag} {r.get('主队','')} vs {r.get('客队','')} [{verdict}] {score}")
+
+    append_cases(cases)  # 案例入库(去重)
+
+    settled = red + black + push
+    rate = f"{red/settled*100:.0f}%" if settled else "-"
+    lines = [f"### 📊 每日复盘日报 {day_start.strftime('%m-%d')} 12:00 ~ {day_end.strftime('%m-%d')} 12:00\n"]
+    lines.append(f"**推送 {len(day_rows)} 场 | 红 {red} 黑 {black} 走 {push} 待定 {pending} | 胜率 {rate}**")
+    lines.append("")
+    for d in detail:
+        lines.append(f"- {d}")
+
+    webhook = os.environ.get("WECOM_WEBHOOK", "")
+    if webhook:
+        from wecom_push import send_markdown
+        content = "\n".join(lines)
+        if len(content) > 4000:
+            content = content[:4000]
+        return send_markdown(webhook, content)
+    return None
+
+
+REPORT_STATE = "report_state.json"
+CASE_LIBRARY = "case_library.json"
+
+
+def append_cases(cases):
+    """把复盘完的案例追加进案例库(按 match_id 去重), 供'案例喂回 AI'使用"""
+    if not cases:
+        return
+    lib = []
+    if os.path.exists(CASE_LIBRARY):
+        try:
+            lib = json.load(open(CASE_LIBRARY, encoding="utf-8"))
+            if not isinstance(lib, list):
+                lib = []
+        except Exception:
+            lib = []
+    seen = {c.get("match_id") for c in lib}
+    for c in cases:
+        if c.get("match_id") and c["match_id"] not in seen:
+            lib.append(c)
+            seen.add(c["match_id"])
+    json.dump(lib, open(CASE_LIBRARY, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def maybe_daily_report():
+    """每天 12:00 触发一次日报(持久化防重复)"""
+    now = datetime.now()
+    if now.hour != 12 or now.minute >= 5:
+        return
+    key = now.strftime("%Y-%m-%d")
+    last = ""
+    if os.path.exists(REPORT_STATE):
+        try:
+            last = json.load(open(REPORT_STATE, encoding="utf-8")).get("last_report", "")
+        except Exception:
+            pass
+    if last == key:
+        return
+    try:
+        r = daily_report()
+        json.dump({"last_report": key}, open(REPORT_STATE, "w", encoding="utf-8"))
+        if r:
+            print(f"[日报] 推送结果: {r}")
+        else:
+            print("[日报] 上个业务日无推送记录, 跳过")
+    except Exception as e:
+        print(f"[日报] 失败: {e}")
+
+
 def main():
     load_env()
-    # 日志: print 同时写 scheduler.log(定时任务排查用)
-    logf = open("scheduler.log", "a", encoding="utf-8")
-    sys.stdout = _Tee(sys.stdout, logf)
+    init_logging()
+    use_tools = "--no-tools" not in sys.argv
 
-    upcoming = pre_match_soon(margin=10, window=5)  # 距开赛 5~15 分钟的比赛
-    odds = {o["mid"]: o for o in fetch_score_odds()}
-    model = get_model()  # 泊松模型(参与打分)
-    print(f"距开赛 10 分钟左右(5~15分钟)的比赛: {len(upcoming)} 场")
+    upcoming = pre_match_soon(margin=10, window=5)
+    odds_list = fetch_score_odds()
+    odds = {o["mid"]: o for o in odds_list}
+    pushed = load_pushed()
+
+    hist = update_history(load_history(), upcoming)
+    save_history(hist)
+
+    mode_label = "ToolCalling" if use_tools else "直接Prompt"
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] 距开赛 5~15 分钟比赛: {len(upcoming)} 场 (模式: {mode_label})")
     print("=" * 74)
 
-    results = []  # 收集分析结果用于推送
+    results = []
     for m in upcoming:
-        so = odds.get(m["match_id"])
-        signals = analyze_odds(so) if so else []
+        mid = m["match_id"]
+        if mid in pushed:
+            print(f"· [{m['league']}] {m['home']} vs {m['away']} — 已推送过, 跳过防重")
+            continue
+
+        if detect_jump(hist.get(mid, [])):
+            print(f"✗ [{m['league']}] {m['home']} vs {m['away']} — 亚盘反复横跳震荡, 过滤")
+            continue
+
+        so = odds.get(mid)
+        signals, conflict = analyze_odds(so, return_conflict=True)
+        if conflict:
+            print(f"✗ [{m['league']}] {m['home']} vs {m['away']} — 盘口与水位矛盾冲突, 过滤")
+            continue
+        if not signals:
+            continue
+
         coords = LEAGUE_COORDS.get(m["league"])
         weather = fetch_weather(*coords) if coords else None
         pinnacle = find_match_odds(m["league"], m["home"], m["away"])
         has_odds = bool(pinnacle and pinnacle.get("h2h"))
-        # 模型预测(能映射队名的七大联赛才有)
-        model_info = None
-        if model:
-            h = TEAM_CN2EN.get(m["home"])
-            a = TEAM_CN2EN.get(m["away"])
-            if h and a:
-                try:
-                    probs, lh, la = model.score_probs(h, a)
-                    p_hw = sum(p for (x, y), p in probs.items() if x > y)
-                    p_dr = sum(p for (x, y), p in probs.items() if x == y)
-                    p_aw = sum(p for (x, y), p in probs.items() if x < y)
-                    model_info = (p_hw, p_dr, p_aw, lh + la)
-                except KeyError:
-                    pass
+        model_info = compute_model_metrics(m, so)
+
         print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — {m['mins_to']} 分钟后开赛")
         if model_info:
-            print(f"   模型: 主胜{model_info[0]*100:.0f}% 平{model_info[1]*100:.0f}% "
-                  f"客胜{model_info[2]*100:.0f}% 期望进球{model_info[3]:.2f}")
-        if has_odds:
-            print(f"   赔率: 独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}")
-        for d, desc in signals:
+            print(f"   模型: 主胜{model_info['p_hw']*100:.0f}% 平{model_info['p_dr']*100:.0f}% "
+                  f"客胜{model_info['p_aw']*100:.0f}% | 期望 {model_info['lh']:.2f}:{model_info['la']:.2f}")
+        for _, desc in signals:
             print(f"   盘口: {desc}")
-        if weather and "error" not in weather:
-            print(f"   天气: {weather['desc']} {weather['temp']}°C 降水{weather['rain']}mm 风{weather['wind']}m/s")
-        prompt = build_prompt(m, signals, weather, pinnacle, model_info)
-        ans = ai_score(prompt) if os.environ.get("LLM_API_KEY") else None
+
+        ans = None
+        if os.environ.get("LLM_API_KEY"):
+            fallback_prompt = build_prompt(m, so, signals, weather, pinnacle, model_info)
+            if use_tools:
+                ans = ai_score_with_tools(m, odds, hist, fallback_prompt=fallback_prompt)
+            else:
+                ans = ai_score(fallback_prompt)
+
         if ans:
-            print(f"   [AI] {ans}")
-        # 打分合格才收
-        if is_qualified(ans, signals):
+            print(f"   [AI] {ans.replace(chr(10), ' | ')}")
+
+        verdict = parse_ai_verdict(ans)
+        if verdict and is_direction_aligned(verdict, signals):
+            ah_move = f"{so['ah_open'][1]}->{so['ah_live'][1]}" if so else ""
+            ou_move = f"{so['ou_open'][1]}->{so['ou_live'][1]}" if so else ""
+            model_str = None
+            if model_info:
+                model_str = (f"主{model_info['p_hw']*100:.0f}%/平{model_info['p_dr']*100:.0f}%/客{model_info['p_aw']*100:.0f}% "
+                             f"λ{model_info['lam']:.2f}")
+                if model_info["ou_over_rate"] is not None:
+                    model_str += f" 大球率{model_info['ou_over_rate']*100:.0f}%"
             results.append({
+                "match_id": mid,
                 "home": m["home"], "away": m["away"], "league": m["league"],
+                "kickoff": m.get("kickoff", ""),
                 "mins_to": f"开赛前 {m['mins_to']} 分钟",
-                "model": (f"主胜{model_info[0]*100:.0f}%/平{model_info[1]*100:.0f}%/客胜{model_info[2]*100:.0f}% λ{model_info[3]:.2f}"
-                          if model_info else None),
+                "verdict": verdict,
+                "ah_move": ah_move, "ou_move": ou_move,
+                "model": model_str,
                 "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}" if has_odds else None),
                 "signals": [desc for _, desc in signals],
                 "weather": weather if weather and "error" not in weather else None,
                 "ai": ans,
             })
+            pushed[mid] = time.time()
         else:
-            print("   [过滤] 打分未合格(观望/信号弱), 不推送")
+            print("   [过滤] AI结论为观望或与盘口异动方向不一致, 不推送")
 
-    # 推送到企业微信
-    r = push_to_wecom(results, "开赛前10分钟推荐")
-    print(f"\n推送结果: {r} | 合格 {len(results)} 场")
-
-    if not os.environ.get("LLM_API_KEY"):
-        print("\n提示: 配 LLM_API_KEY(.env) 后自动启用 AI 综合打分。")
-
-
-_model = None
-
-
-def get_model():
-    """懒加载泊松模型(训练一次缓存, 供每场比赛算胜平负概率+期望进球)"""
-    global _model
-    if _model is None:
-        try:
-            _model = load_model("E0", "dc")
-            print(f"泊松模型训练完成: {len(_model.attack)} 支球队")
-        except Exception as e:
-            print(f"模型训练失败(继续用盘口+赔率打分): {e}")
-            _model = False
-    return _model if _model else None
+    if results:
+        r = push_to_wecom(results, "开赛前10分钟推荐")
+        save_pushed(pushed)
+        append_push_csv(results)
+        print(f"\n推送结果: {r} | 合格并记录 {len(results)} 场")
+    else:
+        print("\n本轮无合格推荐场次")
 
 
 def daemon_loop(interval=300):
-    """常驻模式: 每 interval 秒跑一次开赛前10分钟推荐(供云平台部署, 24小时不间断)"""
-    import time
+    """常驻模式: 每 interval 秒跑一次开赛前10分钟推荐"""
+    init_logging()  # 先初始化日志(否则 pythonw 下第一个 print 会丢)
     print(f"[daemon] 常驻模式启动, 每 {interval} 秒运行一次", flush=True)
     while True:
         try:
             main()
+            maybe_daily_report()  # 每天12:00触发日报复盘
         except Exception as e:
             print(f"[daemon] 运行异常(不退出): {e}", flush=True)
         time.sleep(interval)

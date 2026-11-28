@@ -1,27 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-价值注检测: 泊松模型胜平负概率 vs Pinnacle 真实独赢赔率。
-
-之前系统用固定参考水位 0.90 算 EV(近似), 现在用 The Odds API 的真实赔率,
-算 EV = 模型概率 × 赔率 - 1, 只推荐 EV > 安全边际 的价值注。
-
-数据源:
-  - 模型: football-data.co.uk 英超历史(泊松)
-  - 赔率: The Odds API soccer_epl(Pinnacle, 行业最低抽水)
-
-用法: python value_bet.py [--sport soccer_epl] [--margin 0.03]
+价值注检测 & 七大联赛队名映射(football-data 缩写 -> The Odds API 完整英文名)。
 """
 import sys
 
 from football_predictor import PoissonModel
 import fetch_data
 from odds_api import fetch_parsed, SOCCER_LEAGUES
-from betting_advice import TEAM_CN2EN, LEAGUE_CN
+from betting_advice import TEAM_CN2EN
 
-# football-data 队名 -> The Odds API 队名(反查 TEAM_CN2EN)
 CN2EN_REVERSE = {v: k for k, v in TEAM_CN2EN.items()}
-# 额外: The Odds API 用完整名, football-data 用缩写
+
+# football-data 队名 -> The Odds API 队名
 NAME_MAP = {
+    # 英超 / 英冠
     "Man United": "Manchester United", "Man City": "Manchester City",
     "Nott'm Forest": "Nottingham Forest", "Tottenham": "Tottenham Hotspur",
     "Wolves": "Wolverhampton Wanderers", "Newcastle": "Newcastle United",
@@ -34,6 +26,61 @@ NAME_MAP = {
     "Brentford": "Brentford", "Chelsea": "Chelsea",
     "Arsenal": "Arsenal", "Liverpool": "Liverpool",
     "Southampton": "Southampton", "Burnley": "Burnley",
+    # 西甲
+    "Real Madrid": "Real Madrid", "Barcelona": "Barcelona",
+    "Ath Madrid": "Atletico Madrid", "Ath Bilbao": "Athletic Bilbao",
+    "Sociedad": "Real Sociedad", "Betis": "Real Betis",
+    "Villarreal": "Villarreal", "Sevilla": "Sevilla",
+    "Valencia": "Valencia", "Girona": "Girona",
+    "Celta": "Celta Vigo", "Osasuna": "Osasuna",
+    "Mallorca": "Mallorca", "Getafe": "Getafe",
+    "Alaves": "Alaves", "Las Palmas": "Las Palmas",
+    "Vallecano": "Rayo Vallecano", "Espanol": "Espanyol",
+    "Leganes": "Leganes", "Valladolid": "Valladolid",
+    # 德甲
+    "Bayern Munich": "Bayern Munich", "Dortmund": "Borussia Dortmund",
+    "Leverkusen": "Bayer Leverkusen", "RB Leipzig": "RB Leipzig",
+    "Ein Frankfurt": "Eintracht Frankfurt", "Stuttgart": "VfB Stuttgart",
+    "Freiburg": "SC Freiburg", "Wolfsburg": "VfL Wolfsburg",
+    "M'gladbach": "Borussia Monchengladbach", "Werder Bremen": "Werder Bremen",
+    "Hoffenheim": "TSG Hoffenheim", "Mainz": "FSV Mainz 05",
+    "Augsburg": "FC Augsburg", "Union Berlin": "1. FC Union Berlin",
+    "Bochum": "VfL Bochum", "Heidenheim": "1. FC Heidenheim",
+    "St Pauli": "FC St. Pauli", "Holstein Kiel": "Holstein Kiel",
+    # 意甲
+    "Inter": "Inter Milan", "Milan": "AC Milan",
+    "Juventus": "Juventus", "Napoli": "Napoli",
+    "Atalanta": "Atalanta", "Roma": "AS Roma",
+    "Lazio": "Lazio", "Fiorentina": "Fiorentina",
+    "Bologna": "Bologna", "Torino": "Torino",
+    "Udinese": "Udinese", "Genoa": "Genoa",
+    "Cagliari": "Cagliari", "Empoli": "Empoli",
+    "Verona": "Hellas Verona", "Lecce": "Lecce",
+    "Parma": "Parma", "Como": "Como",
+    "Venezia": "Venezia", "Monza": "Monza",
+    # 法甲
+    "Paris SG": "Paris Saint Germain", "Monaco": "AS Monaco",
+    "Marseille": "Marseille", "Lille": "Lille",
+    "Lyon": "Lyon", "Nice": "Nice",
+    "Lens": "Lens", "Rennes": "Rennes",
+    "Brest": "Brest", "Reims": "Stade de Reims",
+    "Toulouse": "Toulouse", "Strasbourg": "Strasbourg",
+    "Nantes": "Nantes", "Montpellier": "Montpellier",
+    "Auxerre": "Auxerre", "Angers": "Angers",
+    "St Etienne": "Saint-Etienne", "Le Havre": "Le Havre",
+    # 荷甲
+    "Ajax": "Ajax", "PSV Eindhoven": "PSV Eindhoven",
+    "Feyenoord": "Feyenoord", "AZ Alkmaar": "AZ Alkmaar",
+    "Twente": "FC Twente", "Utrecht": "FC Utrecht",
+    "Heerenveen": "SC Heerenveen", "Groningen": "FC Groningen",
+    "Nijmegen": "NEC Nijmegen", "Go Ahead Eagles": "Go Ahead Eagles",
+    "Sparta Rotterdam": "Sparta Rotterdam",
+    # 葡超
+    "Benfica": "Benfica", "Porto": "FC Porto",
+    "Sp Lisbon": "Sporting Lisbon", "Sp Braga": "SC Braga",
+    "Guimaraes": "Vitoria Guimaraes", "Famalicao": "Famalicao",
+    "Rio Ave": "Rio Ave", "Boavista": "Boavista",
+    "Gil Vicente": "Gil Vicente",
 }
 
 
@@ -52,10 +99,10 @@ def main():
         margin = float(argv[argv.index("--margin") + 1])
 
     lg_name = SOCCER_LEAGUES.get(sport, sport)
-    # 训练模型(用 football-data 对应联赛)
     fd_code = {"soccer_epl": "E0", "soccer_spain_la_liga": "SP1",
                "soccer_germany_bundesliga": "D1", "soccer_italy_serie_a": "I1",
-               "soccer_france_ligue_one": "F1"}.get(sport, "E0")
+               "soccer_france_ligue_one": "F1", "soccer_netherlands_eredivisie": "N1",
+               "soccer_portugal_primeira_liga": "P1"}.get(sport, "E0")
     print(f"训练泊松模型({lg_name}, football-data {fd_code})...")
     matches = []
     for sn in fetch_data.season_codes(4):
@@ -67,28 +114,14 @@ def main():
     model.train(matches, method="dc")
     print(f"  完成: {len(model.attack)} 支球队, rho={model.rho:.3f}\n")
 
-    # 拉真实赔率
-    print(f"拉 The Odds API 赔率({lg_name}, Pinnacle)...")
     odds = fetch_parsed(sport)
     print(f"  {len(odds)} 场有赔率\n")
-
-    print("=" * 72)
-    print(f"价值注检测 ({lg_name} | 模型 vs Pinnacle 独赢赔率 | 安全边际 {margin*100:.0f}%)")
-    print("=" * 72)
     bets = []
     for m in odds:
         if not m["h2h"]:
             continue
-        home_odds_name = m["home"]
-        away_odds_name = m["away"]
-        # 找 football-data 队名(反查)
-        home_fd = None
-        away_fd = None
-        for fd_name, odds_name in NAME_MAP.items():
-            if odds_name == home_odds_name:
-                home_fd = fd_name
-            if odds_name == away_odds_name:
-                away_fd = fd_name
+        home_fd = next((k for k, v in NAME_MAP.items() if v == m["home"]), None)
+        away_fd = next((k for k, v in NAME_MAP.items() if v == m["away"]), None)
         if not home_fd or not away_fd:
             continue
         try:
@@ -98,32 +131,15 @@ def main():
         p_hw = sum(p for (x, y), p in probs.items() if x > y)
         p_dr = sum(p for (x, y), p in probs.items() if x == y)
         p_aw = sum(p for (x, y), p in probs.items() if x < y)
-        # 模型概率 -> 对应赔率键
-        model_probs = {home_odds_name: p_hw, "Draw": p_dr, away_odds_name: p_aw}
-        # EV 各方向
-        evs = []
-        for name, p in model_probs.items():
-            price = m["h2h"].get(name)
-            if not price:
-                continue
-            ev = p * price - 1.0
-            evs.append((name, p, price, ev))
+        model_probs = {m["home"]: p_hw, "Draw": p_dr, m["away"]: p_aw}
+        evs = [(name, p, m["h2h"][name], p * m["h2h"][name] - 1.0)
+               for name, p in model_probs.items() if m["h2h"].get(name)]
         if not evs:
             continue
-        best = max(evs, key=lambda x: x[3])
-        name, p, price, ev = best
-        flag = "★" if ev > margin else ("·" if ev > 0 else " ")
-        print(f"{flag} {m['home']} vs {m['away']} | 模型 {p*100:.0f}% vs 赔率 {price:.2f} → EV {ev*100:+.1f}%")
+        name, p, price, ev = max(evs, key=lambda x: x[3])
         if ev > margin:
             bets.append((m, name, p, price, ev))
-    print()
-    if bets:
-        print(f"■ 价值注(>安全边际): {len(bets)} 场")
-        for m, name, p, price, ev in bets:
-            print(f"  ★ {m['home']} vs {m['away']} → 下注 {name} @{price:.2f} "
-                  f"(模型{p*100:.0f}%, EV {ev*100:+.1f}%)")
-    else:
-        print("■ 无价值注 —— 模型概率未显著高于庄家赔率(正常, 说明庄家定价有效)")
+    print(f"价值注数量: {len(bets)}")
 
 
 if __name__ == "__main__":
