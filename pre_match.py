@@ -18,6 +18,7 @@ AI 打分: DeepSeek(LLM_API_KEY), 基于能拿到的信息综合给建议, promp
 import json
 import os
 import sys
+import time
 import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta
@@ -141,20 +142,25 @@ def to_odds_team(cn_name):
     return NAME_MAP.get(fd, fd)
 
 
-_odds_cache = {}
+_odds_cache = {}  # sport -> (timestamp, data)
+_ODDS_TTL = 7200  # 2小时过期, 18联赛x12次/天≈216次/月, 在500次免费额度内
 
 
 def get_league_odds(league):
-    """按联赛拉 The Odds API 赔率(带缓存, 每月500请求要省)"""
+    """按联赛拉 The Odds API 赔率(TTL 缓存, 省月配额)"""
     sport = LEAGUE_TO_SPORT.get(league)
     if not sport:
         return []
-    if sport not in _odds_cache:
-        try:
-            _odds_cache[sport] = fetch_parsed(sport)
-        except Exception:
-            _odds_cache[sport] = []
-    return _odds_cache[sport]
+    now = time.time()
+    cached = _odds_cache.get(sport)
+    if cached and now - cached[0] < _ODDS_TTL:
+        return cached[1]
+    try:
+        data = fetch_parsed(sport)
+    except Exception:
+        data = cached[1] if cached else []  # 拉取失败沿用旧缓存
+    _odds_cache[sport] = (now, data)
+    return data
 
 
 def find_match_odds(league, home_cn, away_cn):

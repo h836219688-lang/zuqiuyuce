@@ -17,9 +17,15 @@ Pinnacle(平博) 是行业最低抽水的标杆庄家, 默认优先用它的赔�
 """
 import json
 import os
+import time
 import urllib.request
 
 BASE = "https://api.the-odds-api.com/v4"
+
+# 赔率缓存 TTL(秒): 2 小时。常驻进程里同联赛 2 小时才拉一次,
+# 18 联赛 × 12 次/天 ≈ 216 次/月, 在免费档 500 次/月内。
+_CACHE_TTL = 7200
+_odds_cache = {}  # sport -> (timestamp, data)
 
 # 足球联赛 key -> 中文名
 SOCCER_LEAGUES = {
