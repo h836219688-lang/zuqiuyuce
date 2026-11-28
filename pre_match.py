@@ -29,6 +29,27 @@ from betting_advice import TEAM_CN2EN
 from odds_api import fetch_parsed
 from value_bet import NAME_MAP
 
+
+class _Tee:
+    """把 print 同时写到控制台和日志文件(供定时任务排查)"""
+
+    def __init__(self, *files):
+        self.files = files
+
+    def write(self, s):
+        for f in self.files:
+            try:
+                f.write(s)
+            except Exception:
+                pass
+
+    def flush(self):
+        for f in self.files:
+            try:
+                f.flush()
+            except Exception:
+                pass
+
 # 球探联赛中文名 -> The Odds API sport key
 LEAGUE_TO_SPORT = {
     "英超": "soccer_epl", "英冠": "soccer_england_championship",
@@ -221,32 +242,41 @@ def ai_score(prompt):
 
 
 def push_to_wecom(results, title="赛前分析"):
-    """把分析结果推送到企业微信群(markdown)"""
+    """把分析结果分批推送到企业微信群(每条 <= 4096 字节)"""
     webhook = os.environ.get("WECOM_WEBHOOK", "")
-    if not webhook:
+    if not webhook or not results:
         return None
-    lines = [f"### ⚽ {title}（{len(results)} 场）\n"]
-    for r in results:
-        lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']} 分钟后）")
-        if r.get("odds"):
-            lines.append(f"> 赔率: {r['odds']}")
-        for s in r.get("signals", []):
-            lines.append(f"> 盘口: {s}")
-        if r.get("weather"):
-            w = r["weather"]
-            lines.append(f"> 天气: {w['desc']} {w['temp']}°C 降水{w['rain']}mm 风{w['wind']}m/s")
-        if r.get("ai"):
-            lines.append(f"> AI: {r['ai']}")
-        lines.append("")
-    content = "\n".join(lines)
-    if len(content) > 4000:
-        content = content[:4000]
     from wecom_push import send_markdown
-    return send_markdown(webhook, content)
+    batch = 8  # 每批最多 8 场, 防止超 4096 限制
+    resps = []
+    for i in range(0, len(results), batch):
+        chunk = results[i:i + batch]
+        lines = [f"### ⚽ {title}（{i + 1}-{min(i + batch, len(results))}/{len(results)} 场）\n"]
+        for r in chunk:
+            lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']} 分钟后）")
+            if r.get("odds"):
+                lines.append(f"> 赔率: {r['odds']}")
+            for s in r.get("signals", [])[:2]:  # 最多 2 条盘口信号
+                lines.append(f"> 盘口: {s}")
+            if r.get("weather"):
+                w = r["weather"]
+                lines.append(f"> 天气: {w['desc']} {w['temp']}°C 降水{w['rain']}mm")
+            if r.get("ai"):
+                ai = r["ai"]
+                if len(ai) > 110:
+                    ai = ai[:110] + "..."
+                lines.append(f"> AI: {ai}")
+            lines.append("")
+        content = "\n".join(lines)
+        resps.append(send_markdown(webhook, content))
+    return resps
 
 
 def main():
     load_env()
+    # 日志: print 同时写 scheduler.log(定时任务排查用)
+    logf = open("scheduler.log", "a", encoding="utf-8")
+    sys.stdout = _Tee(sys.stdout, logf)
     hours = 1
     if "--hours" in sys.argv:
         hours = float(sys.argv[sys.argv.index("--hours") + 1])
@@ -263,8 +293,12 @@ def main():
         coords = LEAGUE_COORDS.get(m["league"])
         weather = fetch_weather(*coords) if coords else None
         pinnacle = find_match_odds(m["league"], m["home"], m["away"])
+        has_odds = bool(pinnacle and pinnacle.get("h2h"))
+        # 无信号且无赔率的场次跳过(不调 AI, 不推送, 提速)
+        if not signals and not has_odds:
+            continue
         print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — {m['mins_to']} 分钟后开赛")
-        if pinnacle and pinnacle.get("h2h"):
+        if has_odds:
             print(f"   赔率: 独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}")
         for d, desc in signals:
             print(f"   盘口: {desc}")
@@ -276,22 +310,19 @@ def main():
             ans = ai_score(prompt)
             if ans:
                 print(f"   [AI] {ans}")
-        else:
-            print("   (未配 LLM_API_KEY, 跳过 AI 打分)")
-        # 收集: 只推有信号/赔率的场次
-        if signals or (pinnacle and pinnacle.get("h2h")):
-            results.append({
-                "home": m["home"], "away": m["away"], "league": m["league"],
-                "mins_to": m["mins_to"],
-                "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}"
-                         if pinnacle and pinnacle.get("h2h") else None),
-                "signals": [desc for _, desc in signals],
-                "weather": weather if weather and "error" not in weather else None,
-                "ai": ans,
-            })
+        # 收集推送结果
+        results.append({
+            "home": m["home"], "away": m["away"], "league": m["league"],
+            "mins_to": m["mins_to"],
+            "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}" if has_odds else None),
+            "signals": [desc for _, desc in signals],
+            "weather": weather if weather and "error" not in weather else None,
+            "ai": ans,
+        })
 
     # 推送到企业微信
-    push_to_wecom(results, f"赛前 {hours:.0f} 小时分析")
+    r = push_to_wecom(results, f"赛前 {hours:.0f} 小时分析")
+    print(f"\n推送结果: {r} | 共 {len(results)} 场有信号")
 
     if not os.environ.get("LLM_API_KEY"):
         print("\n提示: 配 LLM_API_KEY(.env) 后自动启用 AI 综合打分。")
