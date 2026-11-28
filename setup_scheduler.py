@@ -61,10 +61,7 @@ if __name__ == "__main__":
     elif "--run" in args:
         run_now()
     else:
-        hours = 1
-        minutes = 30
-        if "--hours" in args:
-            hours = int(args[args.index("--hours") + 1])
+        minutes = 5  # 默认每 5 分钟(开赛10分钟窗口需要高频)
         if "--minutes" in args:
             minutes = int(args[args.index("--minutes") + 1])
-        create_task(hours, minutes)
+        create_task(1, minutes)
