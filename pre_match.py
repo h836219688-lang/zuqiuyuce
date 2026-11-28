@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from titan007_data import fetch_bfdata, fetch_score_odds
 from betting_advice_v2 import analyze_odds
 from ensemble_recommend import load_env
-from betting_advice import TEAM_CN2EN
+from betting_advice import TEAM_CN2EN, load_model
 from odds_api import fetch_parsed
 from value_bet import NAME_MAP
 
@@ -237,9 +237,13 @@ def is_qualified(ans, signals):
     return False
 
 
-def build_prompt(m, signals, weather, odds=None, referee=None, lineup=None):
+def build_prompt(m, signals, weather, odds=None, model_info=None, referee=None, lineup=None):
     lines = [f"比赛: {m['league']} {m['home']} vs {m['away']}, {m['mins_to']} 分钟后开赛"]
     lines.append(f"排名: 主{m['home_rank']} 客{m['away_rank']}")
+    if model_info:
+        p_hw, p_dr, p_aw, lam = model_info
+        lines.append(f"模型预测: 主胜{p_hw*100:.0f}% 平{p_dr*100:.0f}% 客胜{p_aw*100:.0f}% "
+                     f"| 期望进球 {lam:.2f}")
     if odds and odds.get("h2h"):
         lines.append(f"Pinnacle赔率(独赢): {odds['h2h']}")
         if odds.get("spreads"):
@@ -299,8 +303,8 @@ def push_to_wecom(results, title="赛前分析"):
         lines = [f"### ⚽ {title} {now_str}（{i + 1}-{min(i + batch, len(results))}/{len(results)} 场）\n"]
         for r in chunk:
             lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']}）")
-            if r.get("score"):
-                lines.append(f"> 比分: {r['score']}")
+            if r.get("model"):
+                lines.append(f"> 模型: {r['model']}")
             if r.get("odds"):
                 lines.append(f"> 赔率: {r['odds']}")
             for s in r.get("signals", [])[:2]:  # 最多 2 条盘口信号
@@ -327,6 +331,7 @@ def main():
 
     upcoming = pre_match_soon(margin=10, window=5)  # 距开赛 5~15 分钟的比赛
     odds = {o["mid"]: o for o in fetch_score_odds()}
+    model = get_model()  # 泊松模型(参与打分)
     print(f"距开赛 10 分钟左右(5~15分钟)的比赛: {len(upcoming)} 场")
     print("=" * 74)
 
@@ -338,14 +343,31 @@ def main():
         weather = fetch_weather(*coords) if coords else None
         pinnacle = find_match_odds(m["league"], m["home"], m["away"])
         has_odds = bool(pinnacle and pinnacle.get("h2h"))
+        # 模型预测(能映射队名的七大联赛才有)
+        model_info = None
+        if model:
+            h = TEAM_CN2EN.get(m["home"])
+            a = TEAM_CN2EN.get(m["away"])
+            if h and a:
+                try:
+                    probs, lh, la = model.score_probs(h, a)
+                    p_hw = sum(p for (x, y), p in probs.items() if x > y)
+                    p_dr = sum(p for (x, y), p in probs.items() if x == y)
+                    p_aw = sum(p for (x, y), p in probs.items() if x < y)
+                    model_info = (p_hw, p_dr, p_aw, lh + la)
+                except KeyError:
+                    pass
         print(f"\n■ [{m['league']}] {m['home']} vs {m['away']} — {m['mins_to']} 分钟后开赛")
+        if model_info:
+            print(f"   模型: 主胜{model_info[0]*100:.0f}% 平{model_info[1]*100:.0f}% "
+                  f"客胜{model_info[2]*100:.0f}% 期望进球{model_info[3]:.2f}")
         if has_odds:
             print(f"   赔率: 独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}")
         for d, desc in signals:
             print(f"   盘口: {desc}")
         if weather and "error" not in weather:
             print(f"   天气: {weather['desc']} {weather['temp']}°C 降水{weather['rain']}mm 风{weather['wind']}m/s")
-        prompt = build_prompt(m, signals, weather, pinnacle)
+        prompt = build_prompt(m, signals, weather, pinnacle, model_info)
         ans = ai_score(prompt) if os.environ.get("LLM_API_KEY") else None
         if ans:
             print(f"   [AI] {ans}")
@@ -354,6 +376,8 @@ def main():
             results.append({
                 "home": m["home"], "away": m["away"], "league": m["league"],
                 "mins_to": f"开赛前 {m['mins_to']} 分钟",
+                "model": (f"主胜{model_info[0]*100:.0f}%/平{model_info[1]*100:.0f}%/客胜{model_info[2]*100:.0f}% λ{model_info[3]:.2f}"
+                          if model_info else None),
                 "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}" if has_odds else None),
                 "signals": [desc for _, desc in signals],
                 "weather": weather if weather and "error" not in weather else None,
@@ -368,6 +392,22 @@ def main():
 
     if not os.environ.get("LLM_API_KEY"):
         print("\n提示: 配 LLM_API_KEY(.env) 后自动启用 AI 综合打分。")
+
+
+_model = None
+
+
+def get_model():
+    """懒加载泊松模型(训练一次缓存, 供每场比赛算胜平负概率+期望进球)"""
+    global _model
+    if _model is None:
+        try:
+            _model = load_model("E0", "dc")
+            print(f"泊松模型训练完成: {len(_model.attack)} 支球队")
+        except Exception as e:
+            print(f"模型训练失败(继续用盘口+赔率打分): {e}")
+            _model = False
+    return _model if _model else None
 
 
 def daemon_loop(interval=300):
