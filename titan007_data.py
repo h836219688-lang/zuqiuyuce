@@ -94,6 +94,41 @@ def fetch_panlu():
     return parse_panlu(_fetch("panlu_ut.js"))
 
 
+# ---------- 水位数据: scoreOdds_bf.txt ----------
+
+def parse_score_odds(text):
+    """解析 scoreOdds_bf.txt 的水位数据(亚盘/大小球的初盘 vs 即时盘)。
+    格式: 比赛id#时间点,标志,标志,公司1id,亚盘初盘水位,盘口,水位,亚盘即时水位,盘口,水位,
+          公司2id,大小球初盘水位,盘口,水位,大小球即时水位,盘口,水位,标志
+    返回: [{mid, time, ah_open(主水位,盘口,客水位), ah_live, ou_open(大水位,盘口,小水位), ou_live}]"""
+    out = []
+    for m in text.split("^"):
+        if "#" not in m:
+            continue
+        mid = m.split("#")[0].strip().lstrip("\ufeff")
+        segs = m.split("#")[1].split(";")
+        latest = segs[-1] if segs else ""
+        f = latest.split(",")
+        if len(f) < 17:
+            continue
+        try:
+            out.append({
+                "mid": mid, "time": f[0],
+                "ah_open": (f[4], f[5], f[6]),    # 亚盘初盘
+                "ah_live": (f[7], f[8], f[9]),    # 亚盘即时
+                "ou_open": (f[11], f[12], f[13]),  # 大小球初盘
+                "ou_live": (f[14], f[15], f[16]),  # 大小球即时
+            })
+        except IndexError:
+            continue
+    return out
+
+
+def fetch_score_odds():
+    """当前水位数据(亚盘/大小球 初盘 vs 即时盘)"""
+    return parse_score_odds(_fetch("scoreOdds_bf.txt"))
+
+
 def filter_leagues(matches, leagues):
     """按联赛中文名过滤(如 ['英超','西甲','日职联'])"""
     if not leagues:
