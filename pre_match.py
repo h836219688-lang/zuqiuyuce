@@ -295,9 +295,10 @@ def push_to_wecom(results, title="赛前分析"):
     from wecom_push import send_markdown
     batch = 8  # 每批最多 8 场, 防止超 4096 限制
     resps = []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     for i in range(0, len(results), batch):
         chunk = results[i:i + batch]
-        lines = [f"### ⚽ {title}（{i + 1}-{min(i + batch, len(results))}/{len(results)} 场）\n"]
+        lines = [f"### ⚽ {title} {now_str}（{i + 1}-{min(i + batch, len(results))}/{len(results)} 场）\n"]
         for r in chunk:
             lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']}）")
             if r.get("score"):
