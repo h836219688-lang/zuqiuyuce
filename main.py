@@ -316,13 +316,22 @@ def update_injuries_news():
 # ---------- 步骤 2.5: 球探未来赛程 + 真实盘口 ----------
 
 def fetch_titan_fixtures(leagues=None):
-    """球探网未来赛程(含真实亚盘/大小球盘口), 按联赛过滤, 打印盘口参考"""
+    """球探网未来赛程(含真实亚盘/大小球盘口), 按联赛过滤, 打印盘口参考。
+    同时把盘口写入历史文件(odds_history.json), 供异动检测积累时序数据。"""
     bf = titan007_data.fetch_bfdata()
     future = [m for m in bf if m["status"] == "0"]  # 未开赛
     if leagues:
         future = titan007_data.filter_leagues(future, leagues)
     with_line = [m for m in future if m["asian_line"]]
     log(f"球探未来赛程: {len(future)} 场(关注联赛), 其中含亚盘盘口 {len(with_line)} 场")
+    # 盘口历史积累(每次调度自动存档, 供 betting_advice_v2 异动检测)
+    try:
+        from betting_advice_v2 import load_history, save_history, update_history
+        hist = update_history(load_history(), future)
+        save_history(hist)
+        log(f"盘口历史已存档: 累计 {len(hist)} 场(异动检测随采样次数增强)")
+    except Exception as e:
+        log(f"盘口历史存档失败(不退出): {e}")
     for m in future[:20]:
         log(f"  [{m['league']}] {m['home']} vs {m['away']} | "
             f"亚盘 {m['asian_line'] or '-'} 大小 {m['ou_line'] or '-'} | "
