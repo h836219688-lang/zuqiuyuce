@@ -1,0 +1,9 @@
+# 敏感信息, 不提交
+.env
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 运行时数据(可选提交, 按需)
+# odds_history.json

@@ -28,6 +28,20 @@ TITAN_LEAGUES = ["英超", "西甲", "德甲", "意甲", "法甲", "荷甲", "�
                  "日职联", "日职乙", "韩K联", "韩K2", "澳超", "美职业"]
 
 
+def load_env(path=".env"):
+    """从 .env 读环境变量(不覆盖已存在的), 免依赖"""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            os.environ.setdefault(k, v)
+
+
 def score_match(e):
     """综合打分。e 含 m(比赛), signals(盘口/水位), probs, lam, conflict/jump"""
     score = 0.0
@@ -76,12 +90,13 @@ def grade(score):
 
 
 def ai_comment(e, score, grade_):
-    """可选 AI 解读: 配置 LLM_API_KEY 后, 让 LLM 综合信号给自然语言建议"""
+    """可选 AI 解读: 配置 LLM_API_KEY 后, 让 LLM 综合信号给自然语言建议。
+    默认走 DeepSeek(兼容 OpenAI 格式), 可用 LLM_BASE_URL/LLM_MODEL 覆盖。"""
     key = os.environ.get("LLM_API_KEY")
     if not key:
         return None
-    base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
-    model_name = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+    base = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
+    model_name = os.environ.get("LLM_MODEL", "deepseek-chat")
     m = e["m"]
     signals = "; ".join(d for d, _ in e["signals"])
     prompt = (f"你是足球盘口分析助手。比赛:{m['home']} vs {m['away']}({m['league']}), "
@@ -103,6 +118,7 @@ def ai_comment(e, score, grade_):
 
 
 def main():
+    load_env()  # 读 .env 里的 LLM_API_KEY 等
     # 1. 水位 + 比分快照
     odds = fetch_score_odds()
     odds_by_mid = {o["mid"]: o for o in odds}
