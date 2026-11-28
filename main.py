@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import fetch_data
 import football_predictor as fp
 import injuries_news
+import titan007_data
 
 CYCLE_HOURS = int(os.environ.get("CYCLE_HOURS", "6"))
 REF_ODDS = 0.90  # 参考水位, 用于盘口横向比较
@@ -98,6 +99,10 @@ TEAM_NAME_MAP = {
     "SC Braga": "Braga", "Vitoria Guimaraes": "Guimaraes",
     "Vitoria de Guimaraes": "Guimaraes", "Vitoria SC": "Guimaraes",
 }
+
+# 球探网未来赛程关注联赛(中文联赛名, 球探 bfdata 的 league 字段)
+TITAN_LEAGUES = ["英超", "西甲", "德甲", "意甲", "法甲", "荷甲", "葡超",
+                 "日职联", "日职乙", "韩K联", "韩K2", "澳超", "美职业"]
 
 LOG = logging.getLogger("zuqiuyuce")
 
@@ -308,6 +313,23 @@ def update_injuries_news():
     return score
 
 
+# ---------- 步骤 2.5: 球探未来赛程 + 真实盘口 ----------
+
+def fetch_titan_fixtures(leagues=None):
+    """球探网未来赛程(含真实亚盘/大小球盘口), 按联赛过滤, 打印盘口参考"""
+    bf = titan007_data.fetch_bfdata()
+    future = [m for m in bf if m["status"] == "0"]  # 未开赛
+    if leagues:
+        future = titan007_data.filter_leagues(future, leagues)
+    with_line = [m for m in future if m["asian_line"]]
+    log(f"球探未来赛程: {len(future)} 场(关注联赛), 其中含亚盘盘口 {len(with_line)} 场")
+    for m in future[:20]:
+        log(f"  [{m['league']}] {m['home']} vs {m['away']} | "
+            f"亚盘 {m['asian_line'] or '-'} 大小 {m['ou_line'] or '-'} | "
+            f"排名 {m['home_rank']}/{m['away_rank']} | {m['kickoff']}")
+    return future
+
+
 # ---------- 步骤 3: 泊松预测 ----------
 
 def predict_pipeline(played, future, method="dc"):
@@ -430,6 +452,12 @@ def run_once():
         update_injuries_news()
     except Exception as e:
         log(f"伤停新闻更新失败(不退出): {e}")
+
+    # 2.5 球探未来赛程 + 真实盘口
+    try:
+        fetch_titan_fixtures(TITAN_LEAGUES)
+    except Exception as e:
+        log(f"球探未来赛程抓取失败(不退出): {e}")
 
     # 3. 泊松预测
     try:
