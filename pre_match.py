@@ -220,6 +220,31 @@ def ai_score(prompt):
         return f"(AI 调用失败: {ex})"
 
 
+def push_to_wecom(results, title="赛前分析"):
+    """把分析结果推送到企业微信群(markdown)"""
+    webhook = os.environ.get("WECOM_WEBHOOK", "")
+    if not webhook:
+        return None
+    lines = [f"### ⚽ {title}（{len(results)} 场）\n"]
+    for r in results:
+        lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}，{r['mins_to']} 分钟后）")
+        if r.get("odds"):
+            lines.append(f"> 赔率: {r['odds']}")
+        for s in r.get("signals", []):
+            lines.append(f"> 盘口: {s}")
+        if r.get("weather"):
+            w = r["weather"]
+            lines.append(f"> 天气: {w['desc']} {w['temp']}°C 降水{w['rain']}mm 风{w['wind']}m/s")
+        if r.get("ai"):
+            lines.append(f"> AI: {r['ai']}")
+        lines.append("")
+    content = "\n".join(lines)
+    if len(content) > 4000:
+        content = content[:4000]
+    from wecom_push import send_markdown
+    return send_markdown(webhook, content)
+
+
 def main():
     load_env()
     hours = 1
@@ -231,6 +256,7 @@ def main():
     print(f"接下来 {hours} 小时开赛的比赛: {len(upcoming)} 场")
     print("=" * 74)
 
+    results = []  # 收集分析结果用于推送
     for m in upcoming:
         so = odds.get(m["match_id"])
         signals = analyze_odds(so) if so else []
@@ -245,12 +271,27 @@ def main():
         if weather and "error" not in weather:
             print(f"   天气: {weather['desc']} {weather['temp']}°C 降水{weather['rain']}mm 风{weather['wind']}m/s")
         prompt = build_prompt(m, signals, weather, pinnacle)
+        ans = None
         if os.environ.get("LLM_API_KEY"):
             ans = ai_score(prompt)
             if ans:
                 print(f"   [AI] {ans}")
         else:
             print("   (未配 LLM_API_KEY, 跳过 AI 打分)")
+        # 收集: 只推有信号/赔率的场次
+        if signals or (pinnacle and pinnacle.get("h2h")):
+            results.append({
+                "home": m["home"], "away": m["away"], "league": m["league"],
+                "mins_to": m["mins_to"],
+                "odds": (f"独赢 {pinnacle['h2h']} | 大小 {pinnacle['totals']}"
+                         if pinnacle and pinnacle.get("h2h") else None),
+                "signals": [desc for _, desc in signals],
+                "weather": weather if weather and "error" not in weather else None,
+                "ai": ans,
+            })
+
+    # 推送到企业微信
+    push_to_wecom(results, f"赛前 {hours:.0f} 小时分析")
 
     if not os.environ.get("LLM_API_KEY"):
         print("\n提示: 配 LLM_API_KEY(.env) 后自动启用 AI 综合打分。")
