@@ -37,13 +37,22 @@ BF_FIELDS = {
 }
 
 
-def _fetch(path):
-    ts = str(int(time.time() * 1000))
-    url = BASE + path + "?r=007" + ts
-    req = urllib.request.Request(url, headers={"User-Agent": UA,
-                                               "Referer": "https://live.titan007.com/"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return r.read().decode("utf-8", errors="replace")
+def _fetch(path, tries=3, delay=3):
+    """抓取球探数据, DNS 抖动时自动重试(3 次, 间隔 3 秒)"""
+    last_err = None
+    for i in range(tries):
+        try:
+            ts = str(int(time.time() * 1000))
+            url = BASE + path + "?r=007" + ts
+            req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                                       "Referer": "https://live.titan007.com/"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            last_err = e
+            if i < tries - 1:
+                time.sleep(delay)
+    raise last_err
 
 
 def fetch_alias():

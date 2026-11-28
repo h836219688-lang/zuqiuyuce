@@ -55,7 +55,7 @@ def init_logging():
     pythonw(无控制台)下 sys.stdout 为 None, 只写日志文件"""
     if getattr(sys.stdout, "_is_tee", False):
         return
-    logf = open("scheduler.log", "a", encoding="utf-8")
+    logf = open("scheduler.log", "a", encoding="utf-8", buffering=1)  # 行缓冲, pythonw 下立即落盘
     if sys.stdout is None:
         tee = _Tee(logf)  # pythonw 无控制台, 只落盘
     else:
@@ -160,25 +160,29 @@ def append_push_csv(rows):
             ])
 
 
-def fetch_weather(lat, lon):
-    """open-meteo 免费天气(无需 key)"""
+def fetch_weather(lat, lon, tries=3, delay=3):
+    """open-meteo 免费天气(无需 key, DNS 抖动自动重试)"""
     url = ("https://api.open-meteo.com/v1/forecast?"
            f"latitude={lat}&longitude={lon}"
            "&current=temperature_2m,precipitation,weather_code,wind_speed_10m")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            d = json.loads(r.read().decode())
-        cur = d.get("current", {})
-        code = cur.get("weather_code", 0)
-        return {
-            "temp": cur.get("temperature_2m", "?"),
-            "rain": cur.get("precipitation", 0),
-            "wind": cur.get("wind_speed_10m", "?"),
-            "desc": WEATHER_CODES.get(code, f"码{code}"),
-        }
-    except Exception as e:
-        return {"error": str(e)}
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode())
+            cur = d.get("current", {})
+            code = cur.get("weather_code", 0)
+            return {
+                "temp": cur.get("temperature_2m", "?"),
+                "rain": cur.get("precipitation", 0),
+                "wind": cur.get("wind_speed_10m", "?"),
+                "desc": WEATHER_CODES.get(code, f"码{code}"),
+            }
+        except Exception as e:
+            if i == tries - 1:
+                return {"error": str(e)}
+            time.sleep(delay)
+    return {"error": "重试耗尽"}
 
 
 def to_odds_team(cn_name):
@@ -405,31 +409,35 @@ def build_prompt(m, so, signals, weather, odds=None, model_info=None, referee=No
     return "\n".join(lines)
 
 
-def ai_score(prompt):
+def ai_score(prompt, tries=3, delay=3):
     key = os.environ.get("LLM_API_KEY")
     if not key:
         return None
     base = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
     model = os.environ.get("LLM_MODEL", "deepseek-chat")
-    try:
-        req = urllib.request.Request(
-            base + "/chat/completions",
-            data=json.dumps({
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "你是足球亚盘与大小球量化风控助手，谨慎、客观、严格遵守输出格式。"},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.2,
-                "max_tokens": 220,
-            }).encode(),
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=40) as r:
-            d = json.loads(r.read().decode())
-        return d["choices"][0]["message"]["content"].strip()
-    except Exception as ex:
-        return f"(AI 调用失败: {ex})"
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(
+                base + "/chat/completions",
+                data=json.dumps({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": "你是足球亚盘与大小球量化风控助手，谨慎、客观、严格遵守输出格式。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": 220,
+                }).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=40) as r:
+                d = json.loads(r.read().decode())
+            return d["choices"][0]["message"]["content"].strip()
+        except Exception as ex:
+            if i == tries - 1:
+                return f"(AI 调用失败: {ex})"
+            time.sleep(delay)
+    return None
 
 
 # ---------- DeepSeek Tool Calling (自主查询工具) ----------
@@ -520,7 +528,7 @@ TOOLS = [
 ]
 
 
-def _chat_completion(messages, tools=None):
+def _chat_completion(messages, tools=None, tries=3, delay=3):
     key = os.environ.get("LLM_API_KEY")
     base = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
     model = os.environ.get("LLM_MODEL", "deepseek-chat")
@@ -534,16 +542,24 @@ def _chat_completion(messages, tools=None):
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
 
-    req = urllib.request.Request(
-        base + "/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {key}",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last_err = None
+    for i in range(tries):
+        req = urllib.request.Request(
+            base + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            last_err = e
+            if i < tries - 1:
+                time.sleep(delay)
+    raise last_err
 
 
 def ai_score_with_tools(m, odds_by_mid, hist, fallback_prompt=None, max_rounds=4):

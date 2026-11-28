@@ -87,14 +87,22 @@ def next_key():
 
 
 def fetch_odds(sport="soccer_epl", markets="h2h,spreads,totals",
-               bookmakers="pinnacle,bet365,williamhill"):
-    """拉某联赛的赔率, 返回原始 JSON 列表(自动轮换 key 池)"""
-    key = next_key()
-    url = (f"{BASE}/sports/{sport}/odds?apiKey={key}"
-           f"&markets={markets}&bookmakers={bookmakers}")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode())
+               bookmakers="pinnacle,bet365,williamhill", tries=3, delay=3):
+    """拉某联赛的赔率, 返回原始 JSON 列表(自动轮换 key 池 + DNS 重试)"""
+    last_err = None
+    for i in range(tries):
+        key = next_key()
+        url = (f"{BASE}/sports/{sport}/odds?apiKey={key}"
+               f"&markets={markets}&bookmakers={bookmakers}")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:
+            last_err = e
+            if i < tries - 1:
+                time.sleep(delay)
+    raise last_err
 
 
 def parse_match(raw, prefer="pinnacle"):
