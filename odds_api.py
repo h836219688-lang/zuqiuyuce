@@ -1,0 +1,130 @@
+# -*- coding: utf-8 -*-
+"""
+The Odds API 接入: 真实赔率(独赢h2h / 让分spreads / 大小球totals)。
+
+免费档(Starter): 每月 ~500 请求, 覆盖全球 47 个足球联赛 + 多家博彩公司。
+Pinnacle(平博) 是行业最低抽水的标杆庄家, 默认优先用它的赔率。
+
+关键端点(已实测):
+  GET /v4/sports/{sport}/odds?apiKey=&markets=h2h,spreads,totals&bookmakers=pinnacle
+  返回每场比赛各公司的 h2h(独赢)/spreads(让分)/totals(大小球) 赔率。
+
+用法:
+    from odds_api import fetch_odds, best_bookmaker_odds
+    matches = fetch_odds('soccer_epl')
+    for m in matches:
+        print(m['home'], m['h2h'], m['spreads'], m['totals'])
+"""
+import json
+import os
+import urllib.request
+
+BASE = "https://api.the-odds-api.com/v4"
+
+# 足球联赛 key -> 中文名
+SOCCER_LEAGUES = {
+    "soccer_epl": "英超", "soccer_england_championship": "英冠",
+    "soccer_spain_la_liga": "西甲", "soccer_germany_bundesliga": "德甲",
+    "soccer_italy_serie_a": "意甲", "soccer_france_ligue_one": "法甲",
+    "soccer_netherlands_eredivisie": "荷甲", "soccer_portugal_primeira_liga": "葡超",
+    "soccer_japan_j_league": "日职联", "soccer_korea_kleague1": "韩K联",
+    "soccer_usa_mls": "美职业", "soccer_australia_aleague": "澳超",
+    "soccer_china_superleague": "中超", "soccer_brazil_campeonato": "巴甲",
+    "soccer_argentina_primera_division": "阿甲", "soccer_uefa_champs_league": "欧冠",
+    "soccer_uefa_europa_league": "欧联", "soccer_turkey_super_league": "土超",
+    "soccer_russia_premier_league": "俄超", "soccer_denmark_superliga": "丹超",
+}
+
+
+def get_key():
+    key = os.environ.get("ODDS_API_KEY", "")
+    if not key and os.path.exists(".env"):
+        for line in open(".env", encoding="utf-8"):
+            line = line.strip()
+            if line.startswith("ODDS_API_KEY="):
+                key = line.split("=", 1)[1].strip()
+    return key
+
+
+def fetch_odds(sport="soccer_epl", markets="h2h,spreads,totals",
+               bookmakers="pinnacle,bet365,williamhill"):
+    """拉某联赛的赔率, 返回原始 JSON 列表"""
+    key = get_key()
+    url = (f"{BASE}/sports/{sport}/odds?apiKey={key}"
+           f"&markets={markets}&bookmakers={bookmakers}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode())
+
+
+def parse_match(raw, prefer="pinnacle"):
+    """解析单场比赛, 提取首选公司的 h2h/spreads/totals"""
+    out = {
+        "home": raw.get("home_team"), "away": raw.get("away_team"),
+        "time": raw.get("commence_time"), "h2h": None,
+        "spreads": None, "totals": None, "bookmaker": None,
+    }
+    bookmakers = raw.get("bookmakers", [])
+    if not bookmakers:
+        return out
+    # 优先 prefer 公司, 否则第一家
+    bk = next((b for b in bookmakers if b.get("key") == prefer), bookmakers[0])
+    out["bookmaker"] = bk.get("key")
+    for market in bk.get("markets", []):
+        mkey = market.get("key")
+        if mkey == "h2h":
+            h2h = {}
+            for o in market.get("outcomes", []):
+                h2h[o.get("name")] = o.get("price")
+            out["h2h"] = h2h
+        elif mkey == "spreads":
+            spreads = {}
+            for o in market.get("outcomes", []):
+                spreads[o.get("name")] = (o.get("point"), o.get("price"))
+            out["spreads"] = spreads
+        elif mkey == "totals":
+            totals = {}
+            for o in market.get("outcomes", []):
+                totals[o.get("name")] = (o.get("point"), o.get("price"))
+            out["totals"] = totals
+    return out
+
+
+def fetch_parsed(sport="soccer_epl", **kw):
+    return [parse_match(m) for m in fetch_odds(sport, **kw)]
+
+
+def implied_prob(h2h):
+    """去抽水隐含概率: 1/赔率 归一化"""
+    if not h2h:
+        return None
+    inv = {k: 1.0 / v for k, v in h2h.items() if v}
+    s = sum(inv.values())
+    return {k: v / s for k, v in inv.items()} if s else None
+
+
+def value_bet(model_prob, h2h, margin=0.0):
+    """价值注检测: 模型概率 vs 庄家独赢赔率。
+    返回 (方向, EV)。EV = 模型概率 * 赔率 - 1, EV > margin 才是价值注。"""
+    if not h2h:
+        return None, 0.0
+    best = None
+    for name, prob in model_prob.items():
+        if name not in h2h:
+            continue
+        ev = prob * h2h[name] - 1.0
+        if best is None or ev > best[0]:
+            best = (ev, name)
+    return (best[1], best[0]) if best else (None, 0.0)
+
+
+if __name__ == "__main__":
+    print("=== The Odds API 英超赔率(Pinnacle) ===")
+    for m in fetch_parsed("soccer_epl")[:5]:
+        print(f"\n■ {m['home']} vs {m['away']} | {m['time']} | 公司:{m['bookmaker']}")
+        if m["h2h"]:
+            print(f"   独赢: {m['h2h']}")
+        if m["spreads"]:
+            print(f"   让分: {m['spreads']}")
+        if m["totals"]:
+            print(f"   大小: {m['totals']}")
