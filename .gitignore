@@ -7,3 +7,4 @@ __pycache__/
 
 # 运行时数据(可选提交, 按需)
 # odds_history.json
+.odds_keys_pool.json

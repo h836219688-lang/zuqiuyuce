@@ -52,10 +52,44 @@ def get_key():
     return key
 
 
+_key_pool = None
+_key_idx = 0
+
+
+def get_keys():
+    """返回可用 key 列表: 优先 ODDS_API_KEYS(JSON数组池), 否则单个 ODDS_API_KEY"""
+    global _key_pool
+    if _key_pool is not None:
+        return _key_pool
+    pool = os.environ.get("ODDS_API_KEYS", "")
+    if pool:
+        try:
+            keys = json.loads(pool)
+            if isinstance(keys, list) and keys:
+                _key_pool = keys
+                return _key_pool
+        except (json.JSONDecodeError, TypeError):
+            pass
+    k = get_key()
+    _key_pool = [k] if k else []
+    return _key_pool
+
+
+def next_key():
+    """轮换取下一个 key(32个key轮流用, 摊薄每个key的月配额)"""
+    global _key_idx
+    keys = get_keys()
+    if not keys:
+        return ""
+    k = keys[_key_idx % len(keys)]
+    _key_idx += 1
+    return k
+
+
 def fetch_odds(sport="soccer_epl", markets="h2h,spreads,totals",
                bookmakers="pinnacle,bet365,williamhill"):
-    """拉某联赛的赔率, 返回原始 JSON 列表"""
-    key = get_key()
+    """拉某联赛的赔率, 返回原始 JSON 列表(自动轮换 key 池)"""
+    key = next_key()
     url = (f"{BASE}/sports/{sport}/odds?apiKey={key}"
            f"&markets={markets}&bookmakers={bookmakers}")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
