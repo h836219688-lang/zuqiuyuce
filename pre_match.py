@@ -365,5 +365,20 @@ def main():
         print("\n提示: 配 LLM_API_KEY(.env) 后自动启用 AI 综合打分。")
 
 
+def daemon_loop(interval=300):
+    """常驻模式: 每 interval 秒跑一次开赛10分钟观察(供云平台部署, 24小时不间断)"""
+    import time
+    print(f"[daemon] 常驻模式启动, 每 {interval} 秒运行一次", flush=True)
+    while True:
+        try:
+            main()
+        except Exception as e:
+            print(f"[daemon] 运行异常(不退出): {e}", flush=True)
+        time.sleep(interval)
+
+
 if __name__ == "__main__":
-    main()
+    if "--daemon" in sys.argv:
+        daemon_loop()
+    else:
+        main()
