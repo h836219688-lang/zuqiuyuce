@@ -788,40 +788,33 @@ def judge_verdict(verdict, hg, ag, ou_move, ah_move):
 
 
 def ai_verify_review(items):
-    """让 AI 交叉核实结算判定。返回 AI 有异议的 (home,away,score) 集合。
-    规则判定(judge_verdict)是确定性算术不会错, 故以规则为准, AI 异议仅标注供人工复查。"""
+    """让 AI 核实完赛比分是否正确(合理性 + 主客队方向), 返回可疑场次集合。
+    比分来自完场页解析, 可能有主客搞反/解析错/异常数据, 由 AI 交叉核实。"""
     if not items or not os.environ.get("LLM_API_KEY"):
         return set()
     lines = [
-        "你是足球投注结算审核员。逐场核实以下红黑判定, 只指出你认为判定错误的场次。",
-        "判定规则:",
-        "  大球: 总进球(主+客) > 大小盘即时值 → 红; < → 黑; = → 走",
-        "  小球: 总进球 < 大小盘即时值 → 红; > → 黑; = → 走",
-        "  主队亚盘(让球正数=主让, 负数=主受): 主队净胜(主-客) > 让球 → 红; < → 黑; = → 走",
-        "  客队亚盘: 主队净胜 < 让球 → 红; > → 黑; = → 走",
-        "  大小盘/亚盘取 '初->即' 的即时值(-> 右边)",
+        "你是足球赛果审核员。以下完赛比分来自比分网站解析, 请核实每场比分是否可信, 重点看:",
+        "1) 比分是否明显异常(如悬殊比分、异常进球数、与盘口严重背离)",
+        "2) 主客队方向是否可能搞反(结合让球盘口: 让球正=主让、负=主受; 若主队让球却大比分输, 可能主客反了)",
         "",
     ]
     for i, it in enumerate(items, 1):
-        lines.append(f"{i}. {it['home']} vs {it['away']} | 推{it['verdict']} | "
-                     f"大小{it.get('ou_move') or '-'} 亚盘{it.get('ah_move') or '-'} | "
-                     f"比分 {it['score']} | 判定: {it['res']}")
+        lines.append(f"{i}. {it['home']} vs {it['away']} | 比分 {it['score']} | "
+                     f"让球{it.get('ah_move') or '-'} 大小{it.get('ou_move') or '-'}")
     lines.append("")
-    lines.append("只回复有误的场次, 格式: '第N场 应为X'; 若全部正确只回复'全部正确'。")
+    lines.append("只回复可疑场次, 格式: '第N场 可疑: 原因'; 若全部正常只回复'全部正常'。")
     prompt = "\n".join(lines)
     ans = ai_score(prompt)
-    if not ans or "全部正确" in ans:
+    if not ans or "全部正常" in ans:
         return set()
-    disputed = set()
-    for m in re.finditer(r"第?\s*(\d+)\s*场?\s*[应为:：]+\s*(红|黑|走)", ans):
+    suspicious = set()
+    for m in re.finditer(r"第?\s*(\d+)\s*场", ans):
         idx = int(m.group(1)) - 1
         if 0 <= idx < len(items):
             it = items[idx]
-            if it["res"] != m.group(2):
-                print(f"  [AI存疑] 第{idx + 1}场 {it['home']} vs {it['away']}: "
-                      f"规则判定 {it['res']}, AI 认为 {m.group(2)}(以规则为准)")
-                disputed.add((it["home"], it["away"], it["score"]))
-    return disputed
+            print(f"  [AI比分存疑] {it['home']} vs {it['away']} {it['score']}")
+            suspicious.add((it["home"], it["away"], it["score"]))
+    return suspicious
 
 
 def daily_report():
@@ -941,7 +934,7 @@ def daily_report():
 
     append_cases(cases)  # 案例入库(去重)
 
-    # AI 交叉核实(规则判定为准, AI 异议仅标注 ⚠️ 供人工复查)
+    # AI 核实完赛比分(可疑的标注 ⚠️ 供人工复查)
     disputed = ai_verify_review(items) if items else set()
     for d in detail_rows:
         if (d["home"], d["away"], d["score"]) in disputed:
@@ -963,7 +956,7 @@ def daily_report():
         else:
             pending += 1
         flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "取消": "🚫", "待定": "⏳"}.get(res, "⏳")
-        suffix = " ⚠️AI存疑" if d.get("disputed") else ""
+        suffix = " ⚠️比分存疑" if d.get("disputed") else ""
         detail.append(f"{flag} {d['home']} vs {d['away']} [{d['verdict']}] {d['score']}{suffix}")
 
     settled = red + black + push
