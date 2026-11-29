@@ -326,8 +326,8 @@ def compute_model_metrics(m, so):
         ah_line = fnum(so["ah_live"][1])
         ah_home_w = fnum(so["ah_live"][0])
         if ah_line is not None:
-            # settle 期望"主让为正", 球探盘口是"负=主让", 故取 -ah_line
-            res_ah = settle(probs, lambda s: s[0] - s[1], -ah_line)
+            # 球探盘口 正数=主让, settle 期望"主让为正", 直接传 ah_line
+            res_ah = settle(probs, lambda s: s[0] - s[1], ah_line)
             info["ah_rate"] = win_rate(res_ah)
             if ah_home_w and ah_home_w > 0:
                 info["ah_ev"] = ev_of(res_ah, ah_home_w)
@@ -431,7 +431,7 @@ def build_prompt(m, so, signals, weather, odds=None, model_info=None, referee=No
 
     if so:
         lines.append(
-            f"球探盘口(初→即, 负=主让/正=主受): "
+            f"球探盘口(初→即, 正=主让/负=主受): "
             f"亚盘 {so['ah_open'][1]}@{so['ah_open'][0]}/{so['ah_open'][2]} → "
             f"{so['ah_live'][1]}@{so['ah_live'][0]}/{so['ah_live'][2]} | "
             f"大小 {so['ou_open'][1]}@{so['ou_open'][0]}/{so['ou_open'][2]} → "
@@ -698,7 +698,7 @@ def verdict_detail(verdict, ou_move, ah_move):
     """把方向转成明确盘口描述: 大球→'大 2.5', 主队亚盘→'主队让0.5/受让0.25'"""
     def live(move):
         try:
-            return float(move.split("->")[1])
+            return float(str(move).split("->")[-1])
         except (ValueError, IndexError, AttributeError):
             return None
     if verdict in ("大球", "小球"):
@@ -710,10 +710,10 @@ def verdict_detail(verdict, ou_move, ah_move):
         ah = live(ah_move)
         if ah is None:
             return verdict
-        # 球探盘口: 负数=主让, 正数=主受
+        # 球探盘口: 正数=主让, 负数=主受
         if verdict == "主队亚盘":
-            return f"主队{'让' if ah < 0 else '受让'} {abs(ah):g}"
-        return f"客队{'受让' if ah < 0 else '让'} {abs(ah):g}"
+            return f"主队{'让' if ah >= 0 else '受让'} {abs(ah):g}"
+        return f"客队{'受让' if ah >= 0 else '让'} {abs(ah):g}"
     return verdict
 
 
@@ -759,9 +759,9 @@ def push_to_wecom(results, title="赛前分析"):
 
 
 def parse_live_line(move_str):
-    """从 '初->即' 字符串提取即时盘口"""
+    """提取盘口值: '初->即' 取即时, 单个值(完场页终盘)直接取"""
     try:
-        return float(move_str.split("->")[1])
+        return float(str(move_str).split("->")[-1])
     except (ValueError, IndexError, AttributeError):
         return None
 
@@ -778,12 +778,12 @@ def judge_verdict(verdict, hg, ag, ou_move, ah_move):
         return "待定" if ou is None else ("红" if total < ou else ("黑" if total > ou else "走"))
     if verdict == "主队亚盘":
         ah = parse_live_line(ah_move)
-        # 球探盘口: 负数=主让, 正数=主受; 主队赢盘 = 净胜 > 让球数(让球数=-ah)
-        return "待定" if ah is None else ("红" if diff > -ah else ("黑" if diff < -ah else "走"))
+        # 球探盘口: 正数=主让, 负数=主受; 主队赢盘 = 净胜 > 让球数
+        return "待定" if ah is None else ("红" if diff > ah else ("黑" if diff < ah else "走"))
     if verdict == "客队亚盘":
         ah = parse_live_line(ah_move)
-        # 客队赢盘 = 主队净胜 < 让球数(让球数=-ah)
-        return "待定" if ah is None else ("红" if diff < -ah else ("黑" if diff > -ah else "走"))
+        # 客队赢盘 = 主队净胜 < 让球数
+        return "待定" if ah is None else ("红" if diff < ah else ("黑" if diff > ah else "走"))
     if verdict == "主胜":
         return "红" if hg > ag else ("走" if hg == ag else "黑")
     if verdict == "客胜":
@@ -799,7 +799,7 @@ def ai_verify_review(items):
     lines = [
         "你是足球赛果审核员。以下完赛比分来自比分网站解析, 请核实每场比分是否可信, 重点看:",
         "1) 比分是否明显异常(如悬殊比分、异常进球数、与盘口严重背离)",
-        "2) 主客队方向是否可能搞反(结合让球盘口: 让球负=主让、正=主受; 若主队让球却大比分输, 可能主客反了)",
+        "2) 主客队方向是否可能搞反(结合让球盘口: 让球正=主让、负=主受; 若主队让球却大比分输, 可能主客反了)",
         "",
     ]
     for i, it in enumerate(items, 1):
@@ -983,10 +983,16 @@ def daily_report():
         res = None
         hg = ag = None
         score = "-"
-        # 0. 球探完场页(match_id 直接匹配, 覆盖所有联赛)
+        ou_move = r.get("大小初→即", "")
+        ah_move = r.get("亚盘初→即", "")
+        # 0. 球探完场页(match_id 直接匹配, 覆盖所有联赛; 终盘=实时盘口, 优先用于结算)
         if over:
             hg, ag = over["hs"], over["as"]
             score = over["score"]
+            if over.get("ou_line"):
+                ou_move = over["ou_line"]  # 大小球终盘(实时更新)
+            if over.get("ah_line"):
+                ah_move = over["ah_line"]  # 亚盘终盘(实时更新)
         # 1. 本地库完场
         elif db and db.get("state") == "完场":
             try:
@@ -1020,7 +1026,7 @@ def daily_report():
                 res, score = "待定", "-"
 
         if hg is not None and ag is not None and res is None:
-            res = judge_verdict(verdict, hg, ag, r.get("大小初→即", ""), r.get("亚盘初→即", ""))
+            res = judge_verdict(verdict, hg, ag, ou_move, ah_move)
             # 完场的案例落盘(供'案例喂回 AI'匹配使用)
             cases.append({
                 "date": r.get("推送时间", ""),

@@ -163,11 +163,19 @@ def fetch_over_results(date_str):
         sm = re.match(r"(\d+)\s*[-:]\s*(\d+)", _clean(tds[4]))
         if not sm:
             continue
-        results[sid] = {
+        entry = {
             "home": _clean(tds[3]), "away": _clean(tds[5]),
             "hs": int(sm.group(1)), "as": int(sm.group(2)),
             "score": f"{sm.group(1)}:{sm.group(2)}",
         }
+        # 终盘盘口(实时盘口, 开赛时的最终盘): 正数=主让, 负数=主受
+        hdp_m = re.search(r"hdp_?\w*['\"]?\s*val=['\"]([^'\"]*)['\"]", m.group(2))
+        ou_m = re.search(r"ou_?\w*['\"]?\s*val=['\"]([^'\"]*)['\"]", m.group(2))
+        if hdp_m and hdp_m.group(1):
+            entry["ah_line"] = hdp_m.group(1)  # 亚盘终盘
+        if ou_m and ou_m.group(1):
+            entry["ou_line"] = ou_m.group(1)  # 大小球终盘
+        results[sid] = entry
     return results
 
 
