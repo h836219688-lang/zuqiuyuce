@@ -787,6 +787,43 @@ def judge_verdict(verdict, hg, ag, ou_move, ah_move):
     return "待定"
 
 
+def ai_verify_review(items):
+    """让 AI 交叉核实结算判定。返回 AI 有异议的 (home,away,score) 集合。
+    规则判定(judge_verdict)是确定性算术不会错, 故以规则为准, AI 异议仅标注供人工复查。"""
+    if not items or not os.environ.get("LLM_API_KEY"):
+        return set()
+    lines = [
+        "你是足球投注结算审核员。逐场核实以下红黑判定, 只指出你认为判定错误的场次。",
+        "判定规则:",
+        "  大球: 总进球(主+客) > 大小盘即时值 → 红; < → 黑; = → 走",
+        "  小球: 总进球 < 大小盘即时值 → 红; > → 黑; = → 走",
+        "  主队亚盘(让球正数=主让, 负数=主受): 主队净胜(主-客) > 让球 → 红; < → 黑; = → 走",
+        "  客队亚盘: 主队净胜 < 让球 → 红; > → 黑; = → 走",
+        "  大小盘/亚盘取 '初->即' 的即时值(-> 右边)",
+        "",
+    ]
+    for i, it in enumerate(items, 1):
+        lines.append(f"{i}. {it['home']} vs {it['away']} | 推{it['verdict']} | "
+                     f"大小{it.get('ou_move') or '-'} 亚盘{it.get('ah_move') or '-'} | "
+                     f"比分 {it['score']} | 判定: {it['res']}")
+    lines.append("")
+    lines.append("只回复有误的场次, 格式: '第N场 应为X'; 若全部正确只回复'全部正确'。")
+    prompt = "\n".join(lines)
+    ans = ai_score(prompt)
+    if not ans or "全部正确" in ans:
+        return set()
+    disputed = set()
+    for m in re.finditer(r"第?\s*(\d+)\s*场?\s*[应为:：]+\s*(红|黑|走)", ans):
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(items):
+            it = items[idx]
+            if it["res"] != m.group(2):
+                print(f"  [AI存疑] 第{idx + 1}场 {it['home']} vs {it['away']}: "
+                      f"规则判定 {it['res']}, AI 认为 {m.group(2)}(以规则为准)")
+                disputed.add((it["home"], it["away"], it["score"]))
+    return disputed
+
+
 def daily_report():
     """复盘上一个业务日(12:00→次日12:00)的推送记录, 推送日报"""
     if not os.path.exists(LOG_CSV):
@@ -828,12 +865,14 @@ def daily_report():
                 res_db = {}
         except Exception:
             res_db = {}
-    red = black = push = pending = cancelled = 0
-    detail = []
+    items = []  # 已结算场次(供 AI 核实)
+    detail_rows = []  # 每场 {home, away, verdict, score, res}
     cases = []
     for r in day_rows:
         mid = r.get("比赛ID", "")
         verdict = r.get("AI结论", "")
+        home = r.get("主队", "")
+        away = r.get("客队", "")
         db = res_db.get(mid)
         over = over_db.get(mid)
         m = by_id.get(mid)
@@ -866,7 +905,7 @@ def daily_report():
             res, score = "取消", "-"
         else:
             # 5. The Odds API scores 补充(七大联赛历史赛果, 球探 bfdata 查不到时)
-            sc = find_odds_score(r.get("联赛", ""), r.get("主队", ""), r.get("客队", ""))
+            sc = find_odds_score(r.get("联赛", ""), home, away)
             if sc:
                 try:
                     hg, ag = int(sc["hs"]), int(sc["as"])
@@ -883,8 +922,8 @@ def daily_report():
                 "date": r.get("推送时间", ""),
                 "match_id": mid,
                 "league": r.get("联赛", ""),
-                "home": r.get("主队", ""),
-                "away": r.get("客队", ""),
+                "home": home,
+                "away": away,
                 "verdict": verdict,
                 "ou_move": r.get("大小初→即", ""),
                 "ah_move": r.get("亚盘初→即", ""),
@@ -892,7 +931,27 @@ def daily_report():
                 "score": score,
                 "result": res,
             })
+            items.append({
+                "home": home, "away": away, "verdict": verdict,
+                "ou_move": r.get("大小初→即", ""), "ah_move": r.get("亚盘初→即", ""),
+                "score": score, "res": res,
+            })
+        detail_rows.append({"home": home, "away": away, "verdict": verdict,
+                            "score": score, "res": res})
 
+    append_cases(cases)  # 案例入库(去重)
+
+    # AI 交叉核实(规则判定为准, AI 异议仅标注 ⚠️ 供人工复查)
+    disputed = ai_verify_review(items) if items else set()
+    for d in detail_rows:
+        if (d["home"], d["away"], d["score"]) in disputed:
+            d["disputed"] = True
+
+    # 统计 + 明细
+    red = black = push = pending = cancelled = 0
+    detail = []
+    for d in detail_rows:
+        res = d["res"]
         if res == "红":
             red += 1
         elif res == "黑":
@@ -904,9 +963,8 @@ def daily_report():
         else:
             pending += 1
         flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "取消": "🚫", "待定": "⏳"}.get(res, "⏳")
-        detail.append(f"{flag} {r.get('主队','')} vs {r.get('客队','')} [{verdict}] {score}")
-
-    append_cases(cases)  # 案例入库(去重)
+        suffix = " ⚠️AI存疑" if d.get("disputed") else ""
+        detail.append(f"{flag} {d['home']} vs {d['away']} [{d['verdict']}] {d['score']}{suffix}")
 
     settled = red + black + push
     rate = f"{red/settled*100:.0f}%" if settled else "-"
