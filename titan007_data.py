@@ -141,6 +141,36 @@ def fetch_score_odds():
     return parse_score_odds(_fetch("scoreOdds_bf.txt"))
 
 
+def fetch_over_results(date_str):
+    """球探完场比分页(按日期, 覆盖全球所有联赛): 返回 {match_id: {home, away, hs, as, score}}。
+    date_str 格式 'YYYYMMDD'。URL: https://bf.xunlei.bet/football/Over_YYYYMMDD.htm"""
+    url = f"https://bf.xunlei.bet/football/Over_{date_str}.htm"
+    req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                               "Referer": "https://bf.xunlei.bet/"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read()
+    d = raw.decode("gb2312", errors="replace")
+
+    def _clean(s):
+        return re.sub(r"<[^>]+>", "", s).strip()
+
+    results = {}
+    for m in re.finditer(r"sId='(\d+)'[^>]*>(.*?)</tr>", d, re.S):
+        sid = m.group(1)
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", m.group(2), re.S)
+        if len(tds) < 7:
+            continue
+        sm = re.match(r"(\d+)\s*[-:]\s*(\d+)", _clean(tds[4]))
+        if not sm:
+            continue
+        results[sid] = {
+            "home": _clean(tds[3]), "away": _clean(tds[5]),
+            "hs": int(sm.group(1)), "as": int(sm.group(2)),
+            "score": f"{sm.group(1)}:{sm.group(2)}",
+        }
+    return results
+
+
 def filter_leagues(matches, leagues):
     """按联赛中文名过滤(如 ['英超','西甲','日职联'])"""
     if not leagues:

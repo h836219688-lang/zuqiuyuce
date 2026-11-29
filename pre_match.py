@@ -17,7 +17,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 
-from titan007_data import fetch_bfdata, fetch_score_odds, FINISHED_STATUS
+from titan007_data import fetch_bfdata, fetch_score_odds, FINISHED_STATUS, fetch_over_results
 from betting_advice_v2 import analyze_odds, detect_jump, load_history, save_history, update_history, fnum
 from ensemble_recommend import load_env
 from betting_advice import TEAM_CN2EN, LEAGUE_CN, load_model
@@ -789,6 +789,13 @@ def daily_report():
 
     bf = fetch_bfdata()
     by_id = {m["match_id"]: m for m in bf}
+    # 球探完场页(按日期, match_id 直接匹配, 覆盖全球所有联赛) —— 复盘最高优先级赛果源
+    over_db = {}
+    for ds in (day_start.strftime("%Y%m%d"), day_end.strftime("%Y%m%d")):
+        try:
+            over_db.update(fetch_over_results(ds))
+        except Exception as e:
+            print(f"  完场页 {ds} 拉取失败: {e}")
     # 本地赛果库(daemon 每轮累积的完场赛果, 球探只保留当天所以靠它)
     res_db = {}
     if os.path.exists(MATCH_RESULTS):
@@ -805,12 +812,17 @@ def daily_report():
         mid = r.get("比赛ID", "")
         verdict = r.get("AI结论", "")
         db = res_db.get(mid)
+        over = over_db.get(mid)
         m = by_id.get(mid)
         res = None
         hg = ag = None
         score = "-"
+        # 0. 球探完场页(match_id 直接匹配, 覆盖所有联赛)
+        if over:
+            hg, ag = over["hs"], over["as"]
+            score = over["score"]
         # 1. 本地库完场
-        if db and db.get("state") == "完场":
+        elif db and db.get("state") == "完场":
             try:
                 hg, ag = int(db["hs"]), int(db["as"])
                 score = db.get("score", f"{hg}:{ag}")
