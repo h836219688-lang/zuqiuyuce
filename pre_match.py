@@ -22,7 +22,7 @@ from betting_advice_v2 import analyze_odds, detect_jump, load_history, save_hist
 from ensemble_recommend import load_env
 from betting_advice import TEAM_CN2EN, LEAGUE_CN, load_model
 from football_predictor import settle, win_rate, ev_of
-from odds_api import fetch_parsed
+from odds_api import fetch_parsed, fetch_scores
 from value_bet import NAME_MAP
 
 PUSHED_FILE = "pushed_matches.json"
@@ -223,6 +223,24 @@ def find_match_odds(league, home_cn, away_cn):
     for m in get_league_odds(league):
         if m["home"] == home_en and m["away"] == away_en:
             return m
+    return None
+
+
+def find_odds_score(league, home_cn, away_cn):
+    """用 The Odds API scores 查历史赛果(七大联赛, 队名能映射才有)"""
+    sport = LEAGUE_TO_SPORT.get(league)
+    if not sport:
+        return None
+    home_en = to_odds_team(home_cn)
+    away_en = to_odds_team(away_cn)
+    if not home_en or not away_en:
+        return None
+    try:
+        for sc in fetch_scores(sport, days_from=3):
+            if sc["home"] == home_en and sc["away"] == away_en:
+                return sc
+    except Exception:
+        pass
     return None
 
 
@@ -778,7 +796,16 @@ def daily_report():
         elif m and m.get("status") in ("-11", "-14"):
             res, score = "取消", "-"
         else:
-            res, score = "待定", "-"
+            # 5. The Odds API scores 补充(七大联赛历史赛果, 球探 bfdata 查不到时)
+            sc = find_odds_score(r.get("联赛", ""), r.get("主队", ""), r.get("客队", ""))
+            if sc:
+                try:
+                    hg, ag = int(sc["hs"]), int(sc["as"])
+                    score = sc["score"]
+                except (ValueError, TypeError):
+                    hg, ag = None, None
+            if hg is None:
+                res, score = "待定", "-"
 
         if hg is not None and ag is not None and res is None:
             res = judge_verdict(verdict, hg, ag, r.get("大小初→即", ""), r.get("亚盘初→即", ""))

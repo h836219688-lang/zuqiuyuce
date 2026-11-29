@@ -142,6 +142,40 @@ def fetch_parsed(sport="soccer_epl", **kw):
     return [parse_match(m) for m in fetch_odds(sport, **kw)]
 
 
+_scores_cache = {}  # sport -> (timestamp, data)
+
+
+def fetch_scores(sport="soccer_epl", days_from=2):
+    """查过去 N 天该联赛的完场比分(用于复盘结算)。
+    返回 [{home, away, hs, as, score, time}], 带 TTL 缓存省配额"""
+    now = time.time()
+    cached = _scores_cache.get(sport)
+    if cached and now - cached[0] < _CACHE_TTL:
+        return cached[1]
+    key = next_key()
+    url = f"{BASE}/sports/{sport}/scores?apiKey={key}&daysFrom={days_from}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = json.loads(r.read().decode())
+    except Exception:
+        return cached[1] if cached else []
+    out = []
+    for m in raw:
+        if not m.get("completed"):
+            continue
+        smap = {x.get("name"): x.get("score", "0") for x in m.get("scores", [])}
+        out.append({
+            "home": m.get("home_team"), "away": m.get("away_team"),
+            "hs": smap.get(m.get("home_team"), "0"),
+            "as": smap.get(m.get("away_team"), "0"),
+            "score": f"{smap.get(m.get('home_team'),'0')}:{smap.get(m.get('away_team'),'0')}",
+            "time": m.get("commence_time", ""),
+        })
+    _scores_cache[sport] = (now, out)
+    return out
+
+
 def implied_prob(h2h):
     """去抽水隐含概率: 1/赔率 归一化"""
     if not h2h:
