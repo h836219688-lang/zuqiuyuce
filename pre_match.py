@@ -65,15 +65,35 @@ def init_logging():
 
 
 LEAGUE_TO_SPORT = {
-    "英超": "soccer_epl", "英冠": "soccer_england_championship",
-    "西甲": "soccer_spain_la_liga", "德甲": "soccer_germany_bundesliga",
-    "意甲": "soccer_italy_serie_a", "法甲": "soccer_france_ligue_one",
+    # 英格兰
+    "英超": "soccer_epl", "英冠": "soccer_efl_champ",
+    "英甲": "soccer_england_league1", "英乙": "soccer_england_league2",
+    "英联杯": "soccer_england_efl_cup", "足总杯": "soccer_fa_cup",
+    # 欧洲五大 + 次级
+    "西甲": "soccer_spain_la_liga", "西乙": "soccer_spain_segunda_division",
+    "德甲": "soccer_germany_bundesliga", "德乙": "soccer_germany_bundesliga2",
+    "德丙": "soccer_germany_liga3", "德国杯": "soccer_germany_dfb_pokal",
+    "意甲": "soccer_italy_serie_a", "意乙": "soccer_italy_serie_b",
+    "意杯": "soccer_italy_coppa_italia",
+    "法甲": "soccer_france_ligue_one", "法乙": "soccer_france_ligue_two",
+    "法国杯": "soccer_france_coupe_de_france",
+    # 欧洲其他
     "荷甲": "soccer_netherlands_eredivisie", "葡超": "soccer_portugal_primeira_liga",
+    "比甲": "soccer_belgium_first_div", "苏超": "soccer_spl",
+    "土超": "soccer_turkey_super_league", "俄超": "soccer_russia_premier_league",
+    "丹超": "soccer_denmark_superliga", "瑞典超": "soccer_sweden_allsvenskan",
+    "挪超": "soccer_norway_eliteserien", "波兰超": "soccer_poland_ekstraklasa",
+    "瑞士超": "soccer_switzerland_superleague", "奥甲": "soccer_austria_bundesliga",
+    "希超": "soccer_greece_super_league",
+    # 亚洲/美洲
     "日职联": "soccer_japan_j_league", "韩K联": "soccer_korea_kleague1",
     "澳超": "soccer_australia_aleague", "美职业": "soccer_usa_mls",
-    "中超": "soccer_china_superleague", "巴甲": "soccer_brazil_campeonato",
-    "阿甲": "soccer_argentina_primera_division", "欧冠": "soccer_uefa_champs_league",
-    "土超": "soccer_turkey_super_league", "俄超": "soccer_russia_premier_league",
+    "墨超": "soccer_mexico_ligamx", "巴甲": "soccer_brazil_campeonato",
+    "阿甲": "soccer_argentina_primera_division", "智利甲": "soccer_chile_campeonato",
+    "沙特联": "soccer_saudi_arabia_pro_league",
+    # 欧战
+    "欧冠": "soccer_uefa_champs_league", "欧联": "soccer_uefa_europa_league",
+    "欧会杯": "soccer_uefa_europa_conference_league", "欧国联": "soccer_uefa_nations_league",
 }
 
 LEAGUE_COORDS = {
@@ -185,8 +205,22 @@ def fetch_weather(lat, lon, tries=3, delay=3):
     return {"error": "重试耗尽"}
 
 
+# 球探中文名 -> The Odds API 英文名(直接映射, 逐联赛扩充; 用于赔率/赛果匹配)
+ODDS_TEAM_CN2EN = {
+    # 英冠
+    "布莱克本": "Blackburn Rovers", "查尔顿": "Charlton Athletic",
+    "林肯城": "Lincoln City", "卢顿": "Luton Town", "米尔沃尔": "Millwall",
+    # 德乙
+    "柏林赫塔": "Hertha Berlin", "卡尔斯鲁厄": "Karlsruher SC",
+    "荷尔斯泰因": "Holstein Kiel", "凯泽斯劳滕": "1. FC Kaiserslautern",
+    "达姆施塔特": "SV Darmstadt 98", "波鸿": "VfL Bochum",
+}
+
+
 def to_odds_team(cn_name):
-    """球探中文名 -> The Odds API 英文名"""
+    """球探中文名 -> The Odds API 英文名(优先直接映射, 否则经 football-data 中转)"""
+    if cn_name in ODDS_TEAM_CN2EN:
+        return ODDS_TEAM_CN2EN[cn_name]
     fd = TEAM_CN2EN.get(cn_name)
     if not fd:
         return None
