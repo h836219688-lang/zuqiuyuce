@@ -693,6 +693,28 @@ def ai_score_with_tools(m, odds_by_mid, hist, fallback_prompt=None, max_rounds=4
     return None
 
 
+def verdict_detail(verdict, ou_move, ah_move):
+    """把方向转成明确盘口描述: 大球→'大 2.5', 主队亚盘→'主队让0.5/受让0.25'"""
+    def live(move):
+        try:
+            return float(move.split("->")[1])
+        except (ValueError, IndexError, AttributeError):
+            return None
+    if verdict in ("大球", "小球"):
+        ou = live(ou_move)
+        if ou is None:
+            return verdict
+        return f"{verdict[0]} {ou:g}"
+    if verdict in ("主队亚盘", "客队亚盘"):
+        ah = live(ah_move)
+        if ah is None:
+            return verdict
+        if verdict == "主队亚盘":
+            return f"主队{'让' if ah >= 0 else '受让'} {abs(ah):g}"
+        return f"客队{'受让' if ah >= 0 else '让'} {abs(ah):g}"
+    return verdict
+
+
 def push_to_wecom(results, title="赛前分析"):
     """把分析结果分批推送到企业微信群(每条 <= 4096 字节)"""
     webhook = os.environ.get("WECOM_WEBHOOK", "")
@@ -708,10 +730,11 @@ def push_to_wecom(results, title="赛前分析"):
         for r in chunk:
             kt = f"，{r['kickoff']} 开赛" if r.get("kickoff") else ""
             v = r.get("verdict", "")
-            # 方向醒目: 大球/主队橙红, 小球/客队绿色
+            # 方向醒目 + 明确盘口: 大球/主队橙红, 小球/客队绿色
+            v_detail = verdict_detail(v, r.get("ou_move", ""), r.get("ah_move", ""))
             color = {"大球": "warning", "主队亚盘": "warning", "主胜": "warning",
                      "小球": "info", "客队亚盘": "info", "客胜": "info"}.get(v, "comment")
-            verdict_show = f'<font color="{color}">**【{v}】**</font>' if v else ""
+            verdict_show = f'<font color="{color}">**【{v_detail}】**</font>' if v else ""
             lines.append(f"**{r['home']} vs {r['away']}**（{r['league']}{kt}，{r['mins_to']}）→ {verdict_show}")
             if r.get("model"):
                 lines.append(f"> 模型: {r['model']}")
