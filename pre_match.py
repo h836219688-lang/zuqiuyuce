@@ -817,6 +817,112 @@ def ai_verify_review(items):
     return suspicious
 
 
+_over_cache = {}  # date_str -> {match_id: 赛果}
+
+
+def fetch_over_cached(date_str):
+    """完场页缓存(单日 1.4MB, 避免重复拉取)"""
+    if date_str not in _over_cache:
+        _over_cache[date_str] = fetch_over_results(date_str)
+    return _over_cache[date_str]
+
+
+def query_score(match_id, home, away, league):
+    """工具: 综合查询比赛最终比分(完场页多日期 + The Odds API), 供 AI 补全待定场次"""
+    # 1. 完场页(最近 4 天, match_id 直接匹配)
+    for i in range(4):
+        ds = (datetime.now() - timedelta(days=i)).strftime("%Y%m%d")
+        try:
+            over = fetch_over_cached(ds)
+            if match_id and match_id in over:
+                v = dict(over[match_id])
+                v["source"] = f"完场页{ds}"
+                return v
+        except Exception:
+            continue
+    # 2. 完场页按队名匹配(兜底)
+    for i in range(4):
+        ds = (datetime.now() - timedelta(days=i)).strftime("%Y%m%d")
+        try:
+            for v in fetch_over_cached(ds).values():
+                if v["home"] == home and v["away"] == away:
+                    r = dict(v)
+                    r["source"] = f"完场页{ds}(队名匹配)"
+                    return r
+        except Exception:
+            continue
+    # 3. The Odds API scores
+    sc = find_odds_score(league, home, away)
+    if sc:
+        sc["source"] = "TheOddsAPI"
+        return sc
+    return None
+
+
+def ai_query_scores(pending_items):
+    """对待定场次, 让 AI 用工具查询比分补全。返回 {index: score_dict}"""
+    if not pending_items or not os.environ.get("LLM_API_KEY"):
+        return {}
+    query_tool = {
+        "type": "function",
+        "function": {
+            "name": "query_score",
+            "description": "查询一场比赛的最终比分(完场比分)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "match_id": {"type": "string", "description": "比赛ID"},
+                    "home": {"type": "string", "description": "主队名"},
+                    "away": {"type": "string", "description": "客队名"},
+                    "league": {"type": "string", "description": "联赛名"},
+                },
+                "required": ["match_id", "home", "away", "league"],
+            },
+        },
+    }
+    items_desc = []
+    for i, it in enumerate(pending_items, 1):
+        items_desc.append(f"{i}. match_id={it['mid']} {it['home']} vs {it['away']} ({it['league']})")
+    messages = [
+        {"role": "system", "content": "你是足球赛果查询助手。对每场比赛调用 query_score 工具查最终比分, "
+                                     "然后按 '第N场 比分X:Y' 汇总你查到的比分; 查不到的说'第N场 未找到'。"},
+        {"role": "user", "content": "请查询以下比赛的最终比分:\n" + "\n".join(items_desc)},
+    ]
+    found = {}
+    try:
+        for _ in range(4):
+            data = _chat_completion(messages, tools=[query_tool])
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                break
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                try:
+                    args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                if fn == "query_score":
+                    r = query_score(args.get("match_id", ""), args.get("home", ""),
+                                    args.get("away", ""), args.get("league", ""))
+                    result_str = json.dumps(r, ensure_ascii=False) if r else json.dumps({"error": "未找到"}, ensure_ascii=False)
+                else:
+                    result_str = json.dumps({"error": f"未知工具 {fn}"}, ensure_ascii=False)
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
+        # 解析 AI 汇总的比分
+        final = _chat_completion(messages, tools=None)
+        content = (final["choices"][0]["message"].get("content") or "").strip()
+        for m in re.finditer(r"第?\s*(\d+)\s*场\s*[比分为:：]*\s*(\d+)\s*[-:]\s*(\d+)", content):
+            idx = int(m.group(1)) - 1
+            if 0 <= idx < len(pending_items):
+                found[idx] = {"hs": int(m.group(2)), "as": int(m.group(3)),
+                              "score": f"{m.group(2)}:{m.group(3)}"}
+    except Exception as e:
+        print(f"  [AI查询比分异常] {e}")
+    return found
+
+
 def daily_report():
     """复盘上一个业务日(12:00→次日12:00)的推送记录, 推送日报"""
     if not os.path.exists(LOG_CSV):
@@ -846,7 +952,7 @@ def daily_report():
     over_db = {}
     for ds in (day_start.strftime("%Y%m%d"), day_end.strftime("%Y%m%d")):
         try:
-            over_db.update(fetch_over_results(ds))
+            over_db.update(fetch_over_cached(ds))
         except Exception as e:
             print(f"  完场页 {ds} 拉取失败: {e}")
     # 本地赛果库(daemon 每轮累积的完场赛果, 球探只保留当天所以靠它)
@@ -858,8 +964,9 @@ def daily_report():
                 res_db = {}
         except Exception:
             res_db = {}
-    items = []  # 已结算场次(供 AI 核实)
-    detail_rows = []  # 每场 {home, away, verdict, score, res}
+    items = []  # 已结算场次(供 AI 核实比分)
+    detail_rows = []  # 每场 {mid, home, away, verdict, score, res}
+    pending_items = []  # 待定场次(供 AI 补查比分)
     cases = []
     for r in day_rows:
         mid = r.get("比赛ID", "")
@@ -929,10 +1036,30 @@ def daily_report():
                 "ou_move": r.get("大小初→即", ""), "ah_move": r.get("亚盘初→即", ""),
                 "score": score, "res": res,
             })
-        detail_rows.append({"home": home, "away": away, "verdict": verdict,
+        detail_rows.append({"mid": mid, "home": home, "away": away, "verdict": verdict,
                             "score": score, "res": res})
+        if res == "待定":
+            pending_items.append({"mid": mid, "home": home, "away": away,
+                                  "league": r.get("联赛", ""), "verdict": verdict,
+                                  "ou_move": r.get("大小初→即", ""), "ah_move": r.get("亚盘初→即", "")})
 
     append_cases(cases)  # 案例入库(去重)
+
+    # AI 补查待定场次的比分(让 AI 用工具获取数据)
+    if pending_items:
+        found = ai_query_scores(pending_items)
+        for idx, sc in found.items():
+            it = pending_items[idx]
+            new_res = judge_verdict(it["verdict"], sc["hs"], sc["as"], it["ou_move"], it["ah_move"])
+            for d in detail_rows:
+                if d["mid"] == it["mid"]:
+                    d["score"] = sc["score"]
+                    d["res"] = new_res
+                    items.append({"home": it["home"], "away": it["away"], "verdict": it["verdict"],
+                                  "ou_move": it["ou_move"], "ah_move": it["ah_move"],
+                                  "score": sc["score"], "res": new_res})
+                    print(f"  [AI补全比分] {it['home']} vs {it['away']} {sc['score']} → {new_res}")
+                    break
 
     # AI 核实完赛比分(可疑的标注 ⚠️ 供人工复查)
     disputed = ai_verify_review(items) if items else set()
