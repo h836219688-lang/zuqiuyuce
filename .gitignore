@@ -16,3 +16,6 @@ push_history.csv
 scheduler.log
 report_state.json
 *.bak
+
+match_results.json
+watchdog.log

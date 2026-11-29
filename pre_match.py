@@ -17,7 +17,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 
-from titan007_data import fetch_bfdata, fetch_score_odds
+from titan007_data import fetch_bfdata, fetch_score_odds, FINISHED_STATUS
 from betting_advice_v2 import analyze_odds, detect_jump, load_history, save_history, update_history, fnum
 from ensemble_recommend import load_env
 from betting_advice import TEAM_CN2EN, LEAGUE_CN, load_model
@@ -294,9 +294,10 @@ def compute_model_metrics(m, so):
     return info
 
 
-def pre_match_soon(margin=10, window=5):
+def pre_match_soon(margin=10, window=5, bf=None):
     """找距开赛 margin ± window 分钟的未开赛比赛"""
-    bf = fetch_bfdata()
+    if bf is None:
+        bf = fetch_bfdata()
     now = datetime.now()
     out = []
     for m in bf:
@@ -736,23 +737,55 @@ def daily_report():
 
     bf = fetch_bfdata()
     by_id = {m["match_id"]: m for m in bf}
-    red = black = push = pending = 0
+    # 本地赛果库(daemon 每轮累积的完场赛果, 球探只保留当天所以靠它)
+    res_db = {}
+    if os.path.exists(MATCH_RESULTS):
+        try:
+            res_db = json.load(open(MATCH_RESULTS, encoding="utf-8"))
+            if not isinstance(res_db, dict):
+                res_db = {}
+        except Exception:
+            res_db = {}
+    red = black = push = pending = cancelled = 0
     detail = []
     cases = []
     for r in day_rows:
-        m = by_id.get(r.get("比赛ID", ""))
+        mid = r.get("比赛ID", "")
         verdict = r.get("AI结论", "")
-        if m and m.get("status") == "4":
+        db = res_db.get(mid)
+        m = by_id.get(mid)
+        res = None
+        hg = ag = None
+        score = "-"
+        # 1. 本地库完场
+        if db and db.get("state") == "完场":
+            try:
+                hg, ag = int(db["hs"]), int(db["as"])
+                score = db.get("score", f"{hg}:{ag}")
+            except (ValueError, TypeError):
+                hg, ag = None, None
+        # 2. 本地库取消
+        elif db and db.get("state") == "取消":
+            res, score = "取消", "-"
+        # 3. bfdata 实时完场
+        elif m and m.get("status") in FINISHED_STATUS:
             try:
                 hg, ag = int(m["home_score"]), int(m["away_score"])
+                score = f"{hg}:{ag}"
             except (ValueError, TypeError):
-                hg, ag = 0, 0
+                hg, ag = None, None
+        # 4. bfdata 取消/推迟
+        elif m and m.get("status") in ("-11", "-14"):
+            res, score = "取消", "-"
+        else:
+            res, score = "待定", "-"
+
+        if hg is not None and ag is not None and res is None:
             res = judge_verdict(verdict, hg, ag, r.get("大小初→即", ""), r.get("亚盘初→即", ""))
-            score = f"{hg}:{ag}"
-            # 完场的案例落盘(供 3-7 天后'案例喂回 AI'匹配使用)
+            # 完场的案例落盘(供'案例喂回 AI'匹配使用)
             cases.append({
                 "date": r.get("推送时间", ""),
-                "match_id": r.get("比赛ID", ""),
+                "match_id": mid,
                 "league": r.get("联赛", ""),
                 "home": r.get("主队", ""),
                 "away": r.get("客队", ""),
@@ -763,17 +796,18 @@ def daily_report():
                 "score": score,
                 "result": res,
             })
-        else:
-            res, score = "待定", "-"
+
         if res == "红":
             red += 1
         elif res == "黑":
             black += 1
         elif res == "走":
             push += 1
+        elif res == "取消":
+            cancelled += 1
         else:
             pending += 1
-        flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "待定": "⏳"}.get(res, "⏳")
+        flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "取消": "🚫", "待定": "⏳"}.get(res, "⏳")
         detail.append(f"{flag} {r.get('主队','')} vs {r.get('客队','')} [{verdict}] {score}")
 
     append_cases(cases)  # 案例入库(去重)
@@ -781,7 +815,7 @@ def daily_report():
     settled = red + black + push
     rate = f"{red/settled*100:.0f}%" if settled else "-"
     lines = [f"### 📊 每日复盘日报 {day_start.strftime('%m-%d')} 12:00 ~ {day_end.strftime('%m-%d')} 12:00\n"]
-    lines.append(f"**推送 {len(day_rows)} 场 | 红 {red} 黑 {black} 走 {push} 待定 {pending} | 胜率 {rate}**")
+    lines.append(f"**推送 {len(day_rows)} 场 | 红 {red} 黑 {black} 走 {push} 取消 {cancelled} 待定 {pending} | 胜率 {rate}**")
     lines.append("")
     for d in detail:
         lines.append(f"- {d}")
@@ -798,6 +832,47 @@ def daily_report():
 
 REPORT_STATE = "report_state.json"
 CASE_LIBRARY = "case_library.json"
+MATCH_RESULTS = "match_results.json"
+
+
+def collect_results(bf):
+    """把完场/取消比赛的赛果累积到本地(球探 bfdata 只保留当天, 复盘需本地存档)"""
+    res = {}
+    if os.path.exists(MATCH_RESULTS):
+        try:
+            res = json.load(open(MATCH_RESULTS, encoding="utf-8"))
+            if not isinstance(res, dict):
+                res = {}
+        except Exception:
+            res = {}
+    changed = False
+    for m in bf:
+        mid = m.get("match_id", "")
+        if not mid:
+            continue
+        st = m.get("status", "")
+        if st in FINISHED_STATUS:  # 完场(-1/-12/4)
+            entry = {
+                "home": m["home"], "away": m["away"], "league": m["league"],
+                "hs": m["home_score"], "as": m["away_score"],
+                "score": f"{m['home_score']}:{m['away_score']}",
+                "state": "完场",
+            }
+        elif st in ("-11", "-14"):  # 推迟/腰斩
+            entry = {
+                "home": m["home"], "away": m["away"], "league": m["league"],
+                "hs": m["home_score"], "as": m["away_score"],
+                "score": "-",
+                "state": "取消",
+            }
+        else:
+            continue
+        if mid not in res:
+            res[mid] = entry
+            changed = True
+    if changed:
+        json.dump(res, open(MATCH_RESULTS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return res
 
 
 def append_cases(cases):
@@ -850,7 +925,9 @@ def main():
     init_logging()
     use_tools = "--no-tools" not in sys.argv
 
-    upcoming = pre_match_soon(margin=10, window=5)
+    bf = fetch_bfdata()
+    collect_results(bf)  # 采集完场赛果到本地(球探只保留当天, 复盘靠它)
+    upcoming = pre_match_soon(margin=10, window=5, bf=bf)
     odds_list = fetch_score_odds()
     odds = {o["mid"]: o for o in odds_list}
     pushed = load_pushed()
