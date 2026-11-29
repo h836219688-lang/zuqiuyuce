@@ -77,7 +77,7 @@ def fnum(s):
 
 def analyze_odds(so, water_threshold=0.08, return_conflict=False):
     """分析初盘 vs 即时盘的盘口异动 + 水位变化。
-    约定: 球探 bfdata / scoreOdds_bf 亚盘盘口通常以“主让为正、主受让为负”。
+    约定: 球探 scoreOdds_bf 亚盘盘口 负数=主让, 正数=主受让 (主让越深数值越负)。
     若同时存在方向矛盾信号(大球+小球 或 主队+客队), 默认直接拦截返回 []。
     """
     if not so:
@@ -108,7 +108,7 @@ def analyze_odds(so, water_threshold=0.08, return_conflict=False):
         if ou_l_under < ou_o_under - water_threshold:
             signals.append(("小球", f"小球水位降 {ou_o_under:.2f}→{ou_l_under:.2f}(小球资金流入)"))
 
-    # 2. 亚盘盘口与水位 (球探约定: 主让为正, 盘口变大代表主队让球加深)
+    # 2. 亚盘盘口与水位 (球探约定: 负数=主让, 正数=主受; 数值变负=主让加深=更看好主队)
     ah_o_line = fnum(so["ah_open"][1])
     ah_l_line = fnum(so["ah_live"][1])
     ah_o_home = fnum(so["ah_open"][0])
@@ -117,9 +117,9 @@ def analyze_odds(so, water_threshold=0.08, return_conflict=False):
     ah_l_away = fnum(so["ah_live"][2])
 
     if ah_o_line is not None and ah_l_line is not None:
-        if ah_l_line > ah_o_line + 1e-6:
+        if ah_l_line < ah_o_line - 1e-6:
             signals.append(("主队", f"亚盘升盘 {so['ah_open'][1]}→{so['ah_live'][1]}(机构更看好主队)"))
-        elif ah_l_line < ah_o_line - 1e-6:
+        elif ah_l_line > ah_o_line + 1e-6:
             signals.append(("客队", f"亚盘降盘 {so['ah_open'][1]}→{so['ah_live'][1]}(机构看衰主队)"))
 
     if ah_o_home is not None and ah_l_home is not None:

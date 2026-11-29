@@ -91,9 +91,9 @@ def load_model(code="E0", method="dc"):
 
 
 def verdict(p_hw, line):
-    """模型主胜概率 + 亚盘盘口(主让为正) -> 投注倾向"""
-    book_home = line >= 0.25
-    book_away = line <= -0.25
+    """模型主胜概率 + 亚盘盘口(负=主让, 正=主受) -> 投注倾向"""
+    book_home = line <= -0.25  # 主让(盘口为负)
+    book_away = line >= 0.25   # 主受/客让(盘口为正)
     if p_hw >= 0.55 and book_home:
         return "倾向主胜", p_hw
     if p_hw <= 0.40 and book_away:

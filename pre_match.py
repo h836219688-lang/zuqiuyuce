@@ -326,7 +326,8 @@ def compute_model_metrics(m, so):
         ah_line = fnum(so["ah_live"][1])
         ah_home_w = fnum(so["ah_live"][0])
         if ah_line is not None:
-            res_ah = settle(probs, lambda s: s[0] - s[1], ah_line)
+            # settle 期望"主让为正", 球探盘口是"负=主让", 故取 -ah_line
+            res_ah = settle(probs, lambda s: s[0] - s[1], -ah_line)
             info["ah_rate"] = win_rate(res_ah)
             if ah_home_w and ah_home_w > 0:
                 info["ah_ev"] = ev_of(res_ah, ah_home_w)
@@ -430,7 +431,7 @@ def build_prompt(m, so, signals, weather, odds=None, model_info=None, referee=No
 
     if so:
         lines.append(
-            f"球探盘口(初→即, 约定主让为正): "
+            f"球探盘口(初→即, 负=主让/正=主受): "
             f"亚盘 {so['ah_open'][1]}@{so['ah_open'][0]}/{so['ah_open'][2]} → "
             f"{so['ah_live'][1]}@{so['ah_live'][0]}/{so['ah_live'][2]} | "
             f"大小 {so['ou_open'][1]}@{so['ou_open'][0]}/{so['ou_open'][2]} → "
@@ -709,9 +710,10 @@ def verdict_detail(verdict, ou_move, ah_move):
         ah = live(ah_move)
         if ah is None:
             return verdict
+        # 球探盘口: 负数=主让, 正数=主受
         if verdict == "主队亚盘":
-            return f"主队{'让' if ah >= 0 else '受让'} {abs(ah):g}"
-        return f"客队{'受让' if ah >= 0 else '让'} {abs(ah):g}"
+            return f"主队{'让' if ah < 0 else '受让'} {abs(ah):g}"
+        return f"客队{'受让' if ah < 0 else '让'} {abs(ah):g}"
     return verdict
 
 
@@ -776,10 +778,12 @@ def judge_verdict(verdict, hg, ag, ou_move, ah_move):
         return "待定" if ou is None else ("红" if total < ou else ("黑" if total > ou else "走"))
     if verdict == "主队亚盘":
         ah = parse_live_line(ah_move)
-        return "待定" if ah is None else ("红" if diff > ah else ("黑" if diff < ah else "走"))
+        # 球探盘口: 负数=主让, 正数=主受; 主队赢盘 = 净胜 > 让球数(让球数=-ah)
+        return "待定" if ah is None else ("红" if diff > -ah else ("黑" if diff < -ah else "走"))
     if verdict == "客队亚盘":
         ah = parse_live_line(ah_move)
-        return "待定" if ah is None else ("红" if diff < ah else ("黑" if diff > ah else "走"))
+        # 客队赢盘 = 主队净胜 < 让球数(让球数=-ah)
+        return "待定" if ah is None else ("红" if diff < -ah else ("黑" if diff > -ah else "走"))
     if verdict == "主胜":
         return "红" if hg > ag else ("走" if hg == ag else "黑")
     if verdict == "客胜":
@@ -795,7 +799,7 @@ def ai_verify_review(items):
     lines = [
         "你是足球赛果审核员。以下完赛比分来自比分网站解析, 请核实每场比分是否可信, 重点看:",
         "1) 比分是否明显异常(如悬殊比分、异常进球数、与盘口严重背离)",
-        "2) 主客队方向是否可能搞反(结合让球盘口: 让球正=主让、负=主受; 若主队让球却大比分输, 可能主客反了)",
+        "2) 主客队方向是否可能搞反(结合让球盘口: 让球负=主让、正=主受; 若主队让球却大比分输, 可能主客反了)",
         "",
     ]
     for i, it in enumerate(items, 1):
