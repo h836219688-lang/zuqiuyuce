@@ -1055,6 +1055,7 @@ def daily_report():
                 if d["mid"] == it["mid"]:
                     d["score"] = sc["score"]
                     d["res"] = new_res
+                    d["ai_filled"] = True  # AI 补查的场次, 日报标黄
                     items.append({"home": it["home"], "away": it["away"], "verdict": it["verdict"],
                                   "ou_move": it["ou_move"], "ah_move": it["ah_move"],
                                   "score": sc["score"], "res": new_res})
@@ -1083,14 +1084,16 @@ def daily_report():
         else:
             pending += 1
         flag = {"红": "🔴", "黑": "⚫", "走": "⚪", "取消": "🚫", "待定": "⏳"}.get(res, "⏳")
+        prefix = "🟡" if d.get("ai_filled") else ""
         suffix = " ⚠️比分存疑" if d.get("disputed") else ""
-        detail.append(f"{flag} {d['home']} vs {d['away']} [{d['verdict']}] {d['score']}{suffix}")
+        detail.append(f"{prefix}{flag} {d['home']} vs {d['away']} [{d['verdict']}] {d['score']}{suffix}")
 
     settled = red + black + push
     rate = f"{red/settled*100:.0f}%" if settled else "-"
     lines = [f"### 📊 每日复盘日报 {day_start.strftime('%m-%d')} 12:00 ~ {day_end.strftime('%m-%d')} 12:00\n"]
     lines.append(f"**推送 {len(day_rows)} 场 | 红 {red} 黑 {black} 走 {push} 取消 {cancelled} 待定 {pending} | 胜率 {rate}**")
     lines.append("")
+    lines.append("> 🟡=AI补查比分 ⚠️=比分存疑（请人工核对）")
     for d in detail:
         lines.append(f"- {d}")
 
