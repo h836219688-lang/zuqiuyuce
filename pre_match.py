@@ -1028,8 +1028,11 @@ def daily_report():
     bf = fetch_bfdata()
     by_id = {m["match_id"]: m for m in bf}
     # 球探完场页(按日期, match_id 直接匹配, 覆盖全球所有联赛) —— 复盘最高优先级赛果源
+    # 注意: 完场页按"比赛当地日期"归档, 北京时间凌晨推送的欧洲/美洲比赛会归到前一天,
+    #       所以多查一天(day_start-1), 否则凌晨场次全变"待定"。
     over_db = {}
-    for ds in (day_start.strftime("%Y%m%d"), day_end.strftime("%Y%m%d")):
+    for ds in ((day_start - timedelta(days=1)).strftime("%Y%m%d"),
+               day_start.strftime("%Y%m%d"), day_end.strftime("%Y%m%d")):
         try:
             over_db.update(fetch_over_cached(ds))
         except Exception as e:
