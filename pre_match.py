@@ -927,6 +927,30 @@ def ai_query_scores(pending_items):
     return found
 
 
+def _split_by_bytes(text, limit):
+    """按 UTF-8 字节数分片(在换行处断, 不切断单行)。
+    企业微信 markdown 单条上限 4096 字节, 中文 1 字 3 字节, 不能用字符数判断。"""
+    chunks = []
+    cur = ""
+    for line in text.split("\n"):
+        cand = (cur + "\n" + line) if cur else line
+        if len(cand.encode("utf-8")) > limit and cur:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = cand
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _push_ok(r):
+    """判断企业微信推送结果是否全部成功(errcode==0)"""
+    if isinstance(r, list):
+        return bool(r) and all(isinstance(x, dict) and x.get("errcode") == 0 for x in r)
+    return bool(r) and isinstance(r, dict) and r.get("errcode") == 0
+
+
 def daily_report():
     """复盘上一个业务日(12:00→次日12:00)的推送记录, 推送日报"""
     if not os.path.exists(LOG_CSV):
@@ -1111,9 +1135,14 @@ def daily_report():
     if webhook:
         from wecom_push import send_markdown
         content = "\n".join(lines)
-        if len(content) > 4000:
-            content = content[:4000]
-        return send_markdown(webhook, content)
+        # 企业微信 markdown 单条上限 4096 字节(UTF-8), 按字节分片(留余量)逐条发送
+        chunks = _split_by_bytes(content, 3900)
+        results = []
+        for i, ch in enumerate(chunks, 1):
+            if len(chunks) > 1:
+                ch = f"（{i}/{len(chunks)}）\n" + ch
+            results.append(send_markdown(webhook, ch))
+        return results
     return None
 
 
@@ -1198,11 +1227,16 @@ def maybe_daily_report():
         return
     try:
         r = daily_report()
-        json.dump({"last_report": key}, open(REPORT_STATE, "w", encoding="utf-8"))
-        if r:
-            print(f"[日报] 推送结果: {r}")
-        else:
+        if r is None:
+            # 上个业务日无推送记录, 标记防重复
+            json.dump({"last_report": key}, open(REPORT_STATE, "w", encoding="utf-8"))
             print("[日报] 上个业务日无推送记录, 跳过")
+        elif _push_ok(r):
+            json.dump({"last_report": key}, open(REPORT_STATE, "w", encoding="utf-8"))
+            print(f"[日报] 推送成功: {r}")
+        else:
+            # 推送失败(如超长/网络), 不标记状态, 12:00~12:05 窗口内下一轮重试
+            print(f"[日报] 推送失败(不标记, 待重试): {r}")
     except Exception as e:
         print(f"[日报] 失败: {e}")
 
