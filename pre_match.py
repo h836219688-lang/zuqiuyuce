@@ -710,10 +710,14 @@ def verdict_detail(verdict, ou_move, ah_move):
         ah = live(ah_move)
         if ah is None:
             return verdict
-        # 球探盘口: 正数=主让, 负数=主受
+        # 球探盘口: 正数=主让, 负数=主受 -> 转标准符号(负=让球, 正=受让)
+        if ah == 0:
+            return "平手"
         if verdict == "主队亚盘":
-            return f"主队{'让' if ah >= 0 else '受让'} {abs(ah):g}"
-        return f"客队{'受让' if ah >= 0 else '让'} {abs(ah):g}"
+            sign = "-" if ah >= 0 else "+"   # 主让 -> 主队-X, 主受 -> 主队+X
+            return f"主队{sign}{abs(ah):g}"
+        sign = "+" if ah >= 0 else "-"       # 主让=客受 -> 客队+X, 主受=客让 -> 客队-X
+        return f"客队{sign}{abs(ah):g}"
     return verdict
 
 
