@@ -951,6 +951,53 @@ def _push_ok(r):
     return bool(r) and isinstance(r, dict) and r.get("errcode") == 0
 
 
+def _build_summary(day_start, day_end, detail_rows):
+    """生成复盘总结(总战绩 + 分方向战绩 + 一句话点评), 在日报明细后追加推送"""
+    from collections import defaultdict
+    stat = defaultdict(lambda: {"red": 0, "black": 0, "push": 0, "pending": 0})
+    for d in detail_rows:
+        v = d.get("verdict") or "其他"
+        r = d.get("res")
+        if r == "红":
+            stat[v]["red"] += 1
+        elif r == "黑":
+            stat[v]["black"] += 1
+        elif r == "走":
+            stat[v]["push"] += 1
+        else:
+            stat[v]["pending"] += 1
+
+    tot_red = sum(s["red"] for s in stat.values())
+    tot_black = sum(s["black"] for s in stat.values())
+    tot_push = sum(s["push"] for s in stat.values())
+    tot_pending = sum(s["pending"] for s in stat.values())
+    tot_settled = tot_red + tot_black + tot_push
+    rate = f"{tot_red/tot_settled*100:.0f}%" if tot_settled else "-"
+
+    lines = ["### 📈 复盘总结\n"]
+    lines.append(f"**{day_start.strftime('%m-%d')} 12:00 ~ {day_end.strftime('%m-%d')} 12:00**")
+    lines.append(f"推送 {len(detail_rows)} 场 | 红 {tot_red} 黑 {tot_black} 走 {tot_push} 待定 {tot_pending} | 胜率 {rate}")
+    lines.append("")
+    lines.append("**分方向表现**")
+    dirs = sorted(stat.items(), key=lambda kv: -(kv[1]["red"] + kv[1]["black"] + kv[1]["push"]))
+    for v, s in dirs:
+        st = s["red"] + s["black"] + s["push"]
+        if st == 0:
+            continue
+        r = f"{s['red']/st*100:.0f}%" if st else "-"
+        lines.append(f"- **{v}**: 红 {s['red']} 黑 {s['black']} 走 {s['push']} | 胜率 {r}")
+
+    # 一句话点评: 样本 >=3 的方向里, 胜率最高/最低
+    scored = [(v, s["red"]/(s["red"]+s["black"]), s["red"]+s["black"])
+              for v, s in stat.items() if s["red"] + s["black"] >= 3]
+    if scored:
+        best = max(scored, key=lambda x: x[1])
+        worst = min(scored, key=lambda x: x[1])
+        lines.append("")
+        lines.append(f"> 今日最稳: **{best[0]}**({best[1]*100:.0f}%)，偏弱: **{worst[0]}**({worst[1]*100:.0f}%)")
+    return "\n".join(lines)
+
+
 def daily_report():
     """复盘上一个业务日(12:00→次日12:00)的推送记录, 推送日报"""
     if not os.path.exists(LOG_CSV):
@@ -1142,6 +1189,10 @@ def daily_report():
             if len(chunks) > 1:
                 ch = f"（{i}/{len(chunks)}）\n" + ch
             results.append(send_markdown(webhook, ch))
+        # 日报明细之后, 追加一条复盘总结(总战绩 + 分方向 + 一句话点评)
+        summary = _build_summary(day_start, day_end, detail_rows)
+        if summary:
+            results.append(send_markdown(webhook, summary))
         return results
     return None
 
