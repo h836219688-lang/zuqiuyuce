@@ -75,10 +75,12 @@ def fnum(s):
     return None
 
 
-def analyze_odds(so, water_threshold=0.08, return_conflict=False):
+def analyze_odds(so, water_threshold=0.08, overheat_threshold=0.15, return_conflict=False):
     """分析初盘 vs 即时盘的盘口异动 + 水位变化。
     约定: 球探 scoreOdds_bf 亚盘盘口 正数=主让, 负数=主受让 (主让越深数值越大)。
     若同时存在方向矛盾信号(大球+小球 或 主队+客队), 默认直接拦截返回 []。
+    过热过滤: 水位降幅超过 overheat_threshold(默认0.15) 视为庄家诱多, 不生成该转热信号
+              (实证: 水位降0.08~0.15甜区赢盘率67.6%, 降>0.15过热仅52.5%)。
     """
     if not so:
         return ([], False) if return_conflict else []
@@ -102,11 +104,15 @@ def analyze_odds(so, water_threshold=0.08, return_conflict=False):
         if ou_l_over > ou_o_over + water_threshold:
             signals.append(("小球", f"大球水位升 {ou_o_over:.2f}→{ou_l_over:.2f}(大球赔付抬高, 转冷)"))
         elif ou_l_over < ou_o_over - water_threshold:
-            signals.append(("大球", f"大球水位降 {ou_o_over:.2f}→{ou_l_over:.2f}(大球赔付压低, 转热)"))
+            drop = ou_o_over - ou_l_over
+            if drop <= overheat_threshold:  # 过热(降幅>0.15)不生成, 庄家诱多
+                signals.append(("大球", f"大球水位降 {ou_o_over:.2f}→{ou_l_over:.2f}(大球赔付压低, 转热)"))
 
     if ou_o_under is not None and ou_l_under is not None:
         if ou_l_under < ou_o_under - water_threshold:
-            signals.append(("小球", f"小球水位降 {ou_o_under:.2f}→{ou_l_under:.2f}(小球资金流入)"))
+            drop = ou_o_under - ou_l_under
+            if drop <= overheat_threshold:
+                signals.append(("小球", f"小球水位降 {ou_o_under:.2f}→{ou_l_under:.2f}(小球资金流入)"))
 
     # 2. 亚盘盘口与水位 (球探约定: 正数=主让, 负数=主受; 数值变大=主让加深=更看好主队)
     ah_o_line = fnum(so["ah_open"][1])
@@ -126,11 +132,15 @@ def analyze_odds(so, water_threshold=0.08, return_conflict=False):
         if ah_l_home > ah_o_home + water_threshold:
             signals.append(("客队", f"主队水位升 {ah_o_home:.2f}→{ah_l_home:.2f}(主队赔付抬高, 转冷)"))
         elif ah_l_home < ah_o_home - water_threshold:
-            signals.append(("主队", f"主队水位降 {ah_o_home:.2f}→{ah_l_home:.2f}(主队赔付压低, 转热)"))
+            drop = ah_o_home - ah_l_home
+            if drop <= overheat_threshold:  # 过热(降幅>0.15)不生成, 庄家诱多
+                signals.append(("主队", f"主队水位降 {ah_o_home:.2f}→{ah_l_home:.2f}(主队赔付压低, 转热)"))
 
     if ah_o_away is not None and ah_l_away is not None:
         if ah_l_away < ah_o_away - water_threshold:
-            signals.append(("客队", f"客队水位降 {ah_o_away:.2f}→{ah_l_away:.2f}(客队赔付压低, 受热)"))
+            drop = ah_o_away - ah_l_away
+            if drop <= overheat_threshold:
+                signals.append(("客队", f"客队水位降 {ah_o_away:.2f}→{ah_l_away:.2f}(客队赔付压低, 受热)"))
 
     # 去重相同描述
     dedup = []
