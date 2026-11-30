@@ -1363,6 +1363,12 @@ def main():
 
         verdict = parse_ai_verdict(ans)
         if verdict and is_direction_aligned(verdict, signals):
+            # 深盘大小球过滤: 深盘(让0.75+)时大小球信号失真(实证 深盘大球47.7%/小球50.7% vs 浅盘57.1%/62.3%), 只推亚盘
+            if verdict in ("大球", "小球") and so:
+                ah_live = fnum(so["ah_live"][1]) if len(so.get("ah_live", [])) > 1 else None
+                if ah_live is not None and abs(ah_live) >= 0.75:
+                    print(f"   [过滤] 深盘({ah_live:g})大小球信号不可靠(历史48~51%), 只推亚盘")
+                    continue
             ah_move = f"{so['ah_open'][1]}->{so['ah_live'][1]}" if so else ""
             ou_move = f"{so['ou_open'][1]}->{so['ou_live'][1]}" if so else ""
             model_str = None
